@@ -8,12 +8,12 @@ import pytest
 
 from trendspyg import clear_rss_cache
 from trendspyg.exceptions import DownloadError, InvalidParameterError, RateLimitError
+from trendspyg.regions import validate_geo
 from trendspyg.rss_downloader import (
     _format_output,
     _handle_http_error,
     _make_cache_key,
     _parse_rss_xml,
-    _validate_geo_rss,
     download_google_trends_rss,
 )
 
@@ -308,31 +308,31 @@ class TestValidateGeo:
 
     def test_valid_country(self):
         """Test valid country codes"""
-        assert _validate_geo_rss("US") == "US"
-        assert _validate_geo_rss("GB") == "GB"
-        assert _validate_geo_rss("CA") == "CA"
+        assert validate_geo("US") == "US"
+        assert validate_geo("GB") == "GB"
+        assert validate_geo("CA") == "CA"
 
     def test_valid_us_state(self):
         """Test valid US state codes"""
-        assert _validate_geo_rss("US-CA") == "US-CA"
-        assert _validate_geo_rss("US-NY") == "US-NY"
+        assert validate_geo("US-CA") == "US-CA"
+        assert validate_geo("US-NY") == "US-NY"
 
     def test_lowercase_converted(self):
         """Test lowercase is converted to uppercase"""
-        assert _validate_geo_rss("us") == "US"
-        assert _validate_geo_rss("us-ca") == "US-CA"
+        assert validate_geo("us") == "US"
+        assert validate_geo("us-ca") == "US-CA"
 
     def test_invalid_geo(self):
         """Test invalid geo raises error"""
         with pytest.raises(InvalidParameterError) as exc_info:
-            _validate_geo_rss("INVALID")
+            validate_geo("INVALID")
 
         assert "Invalid geo code" in str(exc_info.value)
 
     def test_invalid_geo_suggests_similar(self):
         """Test invalid geo suggests similar codes"""
         with pytest.raises(InvalidParameterError) as exc_info:
-            _validate_geo_rss("USA")
+            validate_geo("USA")
 
         assert "Did you mean" in str(exc_info.value)
 

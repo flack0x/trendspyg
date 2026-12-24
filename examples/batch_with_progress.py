@@ -46,7 +46,7 @@ async def async_batch_example():
     results = await download_google_trends_rss_batch_async(
         countries,
         show_progress=True,
-        max_concurrent=5,  # Limit concurrent requests to avoid rate limits
+        max_concurrent=5,
     )
 
     print(f"\nFetched {len(results)} countries:")

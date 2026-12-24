@@ -29,8 +29,11 @@ Typical use::
 from __future__ import annotations
 
 import time
+import warnings
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, cast
 
+from .exceptions import DownloadError, InvalidParameterError, RateLimitError
+from .regions import validate_geo
 from .rss_downloader import download_google_trends_rss
 from .types import TrendChange
 
@@ -40,6 +43,22 @@ MONITOR_SCHEMA_VERSION = "1.1"
 
 #: The complete set of events :func:`diff_trends` can emit.
 CHANGE_EVENTS = ("new", "dropped", "volume_up", "volume_down", "rank_change")
+
+
+#: Failed polls in a row after which :func:`watch_google_trends_rss` gives up.
+_MAX_FAILED_POLLS = 5
+
+
+def _validate_events(events: Optional[Sequence[str]]) -> None:
+    """Reject an event name that can never occur, instead of staying silent forever."""
+    if events is None:
+        return
+    unknown = [events] if isinstance(events, str) else [e for e in events if e not in CHANGE_EVENTS]
+    if unknown:
+        raise InvalidParameterError(
+            f"Invalid events: {', '.join(map(repr, unknown))}. "
+            f"Pass a list of: {', '.join(CHANGE_EVENTS)}"
+        )
 
 
 def _keyword(trend: Dict[str, Any]) -> str:
@@ -160,7 +179,11 @@ def filter_changes(
 
     Returns:
         A new filtered list (input is not mutated).
+
+    Raises:
+        InvalidParameterError: If ``events`` names an event that does not exist.
     """
+    _validate_events(events)
     event_set = set(events) if events is not None else None
     watch_terms = [k.lower() for k in keywords] if keywords else None
 
@@ -215,10 +238,15 @@ def watch_google_trends_rss(
 ) -> Iterator[TrendChange]:
     """Poll the RSS feed and yield each change between consecutive snapshots.
 
-    Safe for continuous polling (the RSS path is browser-free and typically
+    Made for continuous polling (the RSS path is browser-free and typically
     0.2-2s depending on network). The
     first poll establishes a baseline and yields nothing; each later poll is
     diffed against the previous one.
+
+    A later poll that fails (network, or Google refusing for a while) warns and
+    is tried again after ``interval``; changes in between are reported by the
+    next successful poll. The first poll's failure, or five failures in a row,
+    is raised.
 
     Args:
         geo: Country/region code to monitor.
@@ -239,16 +267,67 @@ def watch_google_trends_rss(
 
     Yields:
         :class:`~trendspyg.types.TrendChange` objects, one at a time.
+
+    Raises:
+        InvalidParameterError: At the call, before the first poll, if ``geo``,
+            ``interval`` or ``events`` is invalid.
     """
+    geo = validate_geo(geo)
+    _validate_events(events)
+    if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not interval >= 0:
+        raise InvalidParameterError(f"interval must be 0 or more seconds (got {interval!r}).")
     for reserved in ("output_format", "normalize", "envelope", "cache"):
         rss_kwargs.pop(reserved, None)
+    return _watch(
+        geo,
+        interval,
+        iterations,
+        on_change,
+        min_volume,
+        events,
+        keywords,
+        webhook,
+        sleep,
+        include_context,
+        rss_kwargs,
+    )
 
+
+def _watch(
+    geo: str,
+    interval: float,
+    iterations: Optional[int],
+    on_change: Optional[Callable[[TrendChange], Any]],
+    min_volume: Optional[int],
+    events: Optional[Sequence[str]],
+    keywords: Optional[Sequence[str]],
+    webhook: Optional[str],
+    sleep: Callable[[float], Any],
+    include_context: bool,
+    rss_kwargs: Dict[str, Any],
+) -> Iterator[TrendChange]:
+    """The polling loop behind :func:`watch_google_trends_rss`."""
     previous: Optional[List[Dict[str, Any]]] = None
-    count = 0
+    count = failures = 0
     while iterations is None or count < iterations:
-        result = download_google_trends_rss(
-            geo=geo, cache=False, output_format="dict", envelope=include_context, **rss_kwargs
-        )
+        try:
+            result = download_google_trends_rss(
+                geo=geo, cache=False, output_format="dict", envelope=include_context, **rss_kwargs
+            )
+        except (DownloadError, RateLimitError) as exc:
+            count += 1
+            failures += 1
+            if previous is None or failures >= _MAX_FAILED_POLLS or count == iterations:
+                raise
+            warnings.warn(
+                f"trendspyg watch: a poll of {geo} failed ({str(exc).splitlines()[0]}); "
+                f"trying again in {interval:g}s",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            sleep(interval)
+            continue
+        failures = 0
         context = cast(Dict[str, Any], result) if include_context else {}
         snapshot = cast(List[Dict[str, Any]], context["trends"] if include_context else result)
         count += 1

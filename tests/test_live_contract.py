@@ -19,9 +19,11 @@ The Explore check reports *inconclusive* (skip) if the runner IP is
 rate-limited, because that is Google's mood, not drift.
 """
 
+import json
 from datetime import datetime
 
 import pytest
+import requests
 
 from trendspyg import (
     download_google_trends_csv,
@@ -29,8 +31,10 @@ from trendspyg import (
     download_google_trends_rss,
     get_keyword_suggestions,
 )
-from trendspyg.exceptions import RateLimitError
+from trendspyg.exceptions import DownloadError, RateLimitError
+from trendspyg.explore._parsers import _strip_xssi
 from trendspyg.normalize import _parse_csv_datetime, normalize_csv, normalize_rss
+from trendspyg.regions import region_names
 
 pytestmark = [pytest.mark.network, pytest.mark.contract]
 
@@ -41,11 +45,17 @@ _CSV_HEADERS = {"Trends", "Search volume", "Started", "Ended", "Trend breakdown"
 
 class TestSuggestionsContract:
     def test_topic_lookup_shape(self):
-        try:
-            suggestions = get_keyword_suggestions("apple", cache=False)
-        except RateLimitError as exc:
-            pytest.skip(f"Topic lookup inconclusive — Google rate-limited this IP: {exc}")
-        assert suggestions, "Google offered no candidates for 'apple'; inspect the lookup response"
+        # Google's lookup returns nothing for some words ("apple" since 2026-11-23,
+        # which kept this check red for a month): one answer out of three is enough.
+        suggestions = []
+        for text in ("apple fruit", "python", "bitcoin"):
+            try:
+                suggestions += get_keyword_suggestions(text, cache=False)
+            except RateLimitError as exc:
+                pytest.skip(f"Topic lookup inconclusive — Google rate-limited this IP: {exc}")
+            except DownloadError:
+                continue
+        assert suggestions, "Google offered no candidates for three words; inspect the response"
         for candidate in suggestions:
             assert set(candidate) == {"mid", "title", "type"}
             assert all(isinstance(value, str) and value for value in candidate.values())
@@ -53,7 +63,10 @@ class TestSuggestionsContract:
 
 class TestRssContract:
     def test_rss_feed_shape_and_timestamps(self):
-        trends = download_google_trends_rss(geo="US", cache=False)
+        try:
+            trends = download_google_trends_rss(geo="US", cache=False)
+        except RateLimitError as exc:
+            pytest.skip(f"RSS inconclusive — Google rate-limited this IP: {str(exc)[:80]}")
         assert isinstance(trends, list) and len(trends) >= 1, "RSS feed returned no trends"
 
         for t in trends:
@@ -72,9 +85,10 @@ class TestRssContract:
 
 
 class TestCsvContract:
-    def test_csv_export_headers_and_timestamps_parse(self, tmp_path):
+    @pytest.mark.parametrize("engine", ["http", "browser"])
+    def test_csv_export_headers_and_timestamps_parse(self, tmp_path, engine):
         rows = download_google_trends_csv(
-            geo="US", hours=24, output_format="dict", download_dir=str(tmp_path)
+            geo="US", hours=24, output_format="dict", download_dir=str(tmp_path), engine=engine
         )
         assert isinstance(rows, list) and len(rows) >= 100, f"CSV returned {len(rows)} rows"
         assert _CSV_HEADERS <= set(rows[0]), f"CSV headers changed: {sorted(rows[0])}"
@@ -100,12 +114,41 @@ class TestCsvContract:
         assert sum(1 for x in env["trends"] if not x["is_active"]) == len(ended)
 
 
+class TestPlainPageContract:
+    """The full list without a browser: what docs/LIMITS.md states, checked weekly."""
+
+    def test_windows_and_regions(self):
+        day, week = (
+            download_google_trends_csv(geo="US", hours=hours, output_format="dict", engine="http")
+            for hours in (24, 168)
+        )
+        assert len(week) > 2 * len(day), f"7 days: {len(week)} trends, 24 hours: {len(day)}"
+        assert download_google_trends_csv(geo="GB-ENG", output_format="dict", engine="http")
+
+    def test_google_still_has_the_regions_we_accept(self):
+        url = "https://trends.google.com/trends/api/explore/pickers/geo"
+        response = requests.get(url, params={"hl": "en-US", "tz": 0}, timeout=20)
+        if response.status_code in (403, 429):
+            pytest.skip("region list inconclusive — Google refused this IP")
+        found = set()
+
+        def walk(node, path):
+            for child in node.get("children") or []:
+                found.add("-".join(path + [str(child["id"])]))
+                walk(child, path + [str(child["id"])])
+
+        walk(json.loads(_strip_xssi(response.text)), [])
+        ours = set(region_names(explore=True))
+        assert found == ours, f"new: {sorted(found - ours)[:9]}; gone: {sorted(ours - found)[:9]}"
+
+
 class TestExploreContract:
-    def test_explore_envelope_widgets_still_replay(self):
-        # One browser session, three widgets — the whole Explore contract in one hit.
+    @pytest.mark.parametrize("engine", ["http", "browser"])
+    def test_explore_envelope_widgets_still_replay(self, engine):
+        # One question, three widgets — the whole Explore contract in one hit.
         try:
             env = download_google_trends_explore(
-                "bitcoin", geo="US", timeframe="today 12-m", max_retries=3, retry_wait=6.0
+                "bitcoin", geo="US", timeframe="today 12-m", engine=engine
             )
         except RateLimitError as exc:
             pytest.skip(f"Explore inconclusive — Google rate-limited this IP: {str(exc)[:80]}")

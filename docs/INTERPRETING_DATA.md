@@ -17,9 +17,8 @@ Normalized schema **1.1** adds `request`: CSV downloads record `hours`,
 `category`, `active_only` and `sort_by`; RSS uses `{}` because its geography is
 already in `geo` and it has no category/time filters. These are the requested
 settings, not a claim that every upstream control was independently audited.
-The downloader verifies category selection and, when requested, the active-only
-switch before exporting; it raises `BrowserError` if a filter cannot be applied. `sort_by` does not control CSV
-export order; sort the returned rows explicitly. Older archived schema-1.0
+Since 2.0.0 the filters are applied to Google's own list, compared row by row
+with its CSV export, and `sort_by` orders the result. Older archived schema-1.0
 envelopes have no `request` field and remain readable.
 
 `volume_min` / raw `traffic_min` is a bucket lower bound, with 0 also used for
@@ -49,7 +48,8 @@ off, `get_trend_changes(geo="US", archive=true)` records a fresh baseline.
 The database path can be set with `TRENDSPYG_DB` in the MCP host environment.
 
 For recurring country jobs, pass `cache="disk", archive=True, normalize=True`
-to `download_google_trends_rss_batch_async`, with `max_concurrent=3` or 5.
+to `download_google_trends_rss_batch_async`. If one country fails the others are
+kept (`on_error="skip"`, or `.results` on the exception).
 Repeated cached jobs retain their original observation times.
 
 ## Design a keyword study before interpreting its numbers
@@ -71,8 +71,9 @@ fetch time. Avoid treating search interest as sales or market size.
 ```python
 from trendspyg import get_keyword_suggestions, download_google_trends_comparison
 
-for candidate in get_keyword_suggestions("apple"):
-    print(candidate["mid"], candidate["title"], candidate["type"])
+for text in ("apple company", "apple fruit"):  # "apple" alone returns nothing at Google
+    for candidate in get_keyword_suggestions(text):
+        print(candidate["mid"], candidate["title"], candidate["type"])
 
 # After reviewing the candidates, choose these two meanings explicitly:
 selected = {
@@ -80,27 +81,26 @@ selected = {
     "/m/014j1m": "Apple — Fruit",
 }
 env = download_google_trends_comparison(
-    list(selected), geo="US", cache="disk", cookies="disk", archive=True
+    list(selected), geo="US", cache="disk", archive=True
 )
 study = {"topics": selected, "comparison": env}  # save both labels and raw data
 ```
 
-Lookup needs no Chrome; analyzing the selected IDs still uses Chrome. Lookup
-results are matching candidates, not a popularity ranking or an exhaustive
+Lookup results are matching candidates, not a popularity ranking or an exhaustive
 catalog. `[]` means no candidates, not zero interest. The selected IDs remain
 the keys in the comparison and archive, so keep their labels with your study.
 
 Exclude `is_partial=True` points before comparing complete periods. Check
 `is_empty` on a full Explore response; sparse isolated spikes also deserve
 inspection. Use `download_google_trends_comparison` for 2–5 terms on one shared
-scale. Separate single-keyword studies each have their own normalization.
+scale, or one term in several regions or years. Separate studies each have their
+own normalization, so their numbers cannot be put side by side.
 
-Use `cache="disk"` for repeats and opt into `cookies="disk"` when keeping a
-Google session cookie locally is appropriate. Explore has finite page-load,
-transport and script timeouts, plus a 40–90s browser-work budget checked between
-phases (44s with the MCP retry profile). This is not a whole-call deadline:
-Chrome/driver discovery, first-time downloads and cleanup add time. A hard
-`RateLimitError` means stop and allow a long cooldown, rather than loop.
+Use `cache="disk"` for repeats. Google's anonymous visitor cookie is kept in a
+small local file; pass `cookies=False` where that is not appropriate. Google allows about 90 questions a minute from one
+address; a `RateLimitError` means it kept refusing for as long as the call was
+allowed to wait (80 seconds by default). Ask again a minute or two later. See
+[Limits, tested](LIMITS.md).
 
 ## Related queries are leads, not facts
 
@@ -111,7 +111,8 @@ The same entries came back through trendspyg's headless session, a visible
 browser with a long-established profile on the same machine, and pytrends'
 direct requests, so they are the data Google served, not a parsing error. It is not yet established whether Google
 serves such entries to everyone or only to machines it has flagged; its request
-for that session carried `userType: USER_TYPE_SCRAPER`. Treat related queries,
+for that session carried `userType: USER_TYPE_SCRAPER`. The list was still like
+that on 2026-12-24. Treat related queries,
 especially "Breakout" entries, as leads: explore a surprising one directly
 before reporting it.
 
@@ -142,12 +143,30 @@ The study performs one full Explore query and saves a chart, complete-period
 CSV, descriptive summary, original response and archive. Identical repeats use
 the disk cache. No result from these examples is a causal inference or forecast.
 
-## Upgrading existing workflows
+## Upgrading to 2.0.0
 
-1.8.0 adds an optional lookup function, TypedDict, CLI command and MCP tool.
-Existing functions, argument names/defaults, CLI commands/options and data
-schemas stay unchanged. Topic IDs are selected explicitly; existing text
-keywords are not converted to topics automatically. No new dependency is needed.
+Function names, argument names and output fields are the same. What behaves
+differently:
+
+| Area | Before | Since 2.0.0 |
+|---|---|---|
+| Keyword analysis | Chrome, unless `engine=` said otherwise | Direct requests; Chrome only if they fail. `engine="browser"` restores the old way |
+| The full trending list | Chrome | One plain request; `engine="browser"` restores the old way |
+| Refusals (HTTP 429) | `RateLimitError` at once | Asks again after 3 s, then every 10 s: waits up to `max_retries` x `retry_wait` (80 s) first. Pass smaller values to fail sooner |
+| Google's visitor cookie | kept only with `cookies="disk"` | kept by default in `explore_cookies.json` beside the archive DB; `cookies=False` or `--cookies off` writes nothing |
+| A keyword with a comma | silently another keyword's data | the right data |
+| `sort_by` | no effect | sorts |
+| `output_format="dict"` of the full list | `NaN` for missing values, pandas needed | `None`, no pandas |
+| `"dataframe"`, `"dict"`, `normalize=True` | also left a CSV in `./downloads` | no file, unless `download_dir` is given |
+| A batch with a failing region | exception, everything lost | the rest is fetched; the exception carries `.results`, or use `on_error="skip"` |
+| `prune_archive` / `read_archive` with a text that is no date | compared as text: `prune_archive("yesterday")` deleted everything | `InvalidParameterError` |
+| Unknown `events` for `watch` | nothing was ever reported | `InvalidParameterError` |
+| A failed poll while watching | the watch ended | a warning; it ends after five in a row |
+| Bad timeframes and over-long keywords | a slow failure | `InvalidParameterError` before any request |
+| `RSS explore_link` and the full list's `Explore link` | unusable for some keywords | complete, encoded addresses |
+| Comparison schema | 1.1 | 1.2: `dates` and `periods` when time ranges are compared |
+
+## Upgrading from before 1.7.0
 
 The 1.7.0 corrections can change what an existing workflow observes:
 

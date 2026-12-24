@@ -84,7 +84,7 @@ class FakeSession:
         self.overrides = overrides or {}  # endpoint -> _Response, takes precedence
         self.calls = []
 
-    def request(self, method, url, params=None, timeout=None):
+    def request(self, method, url, params=None, timeout=None, proxies=None):
         endpoint = url.rsplit("/", 1)[-1]
         self.calls.append(
             {"method": method, "endpoint": endpoint, "params": params, "timeout": timeout}
@@ -109,7 +109,7 @@ class FakeSession:
 @pytest.fixture
 def fake(monkeypatch):
     session = FakeSession()
-    monkeypatch.setattr(_http, "_session", session)
+    monkeypatch.setattr(_http, "_sessions", {"": session})
     return session
 
 
@@ -171,7 +171,7 @@ class TestDirectResults:
     def test_comparison_skips_a_related_widget_without_a_keyword(self, monkeypatch):
         widgets = COMPARISON_WIDGETS + [_widget("RELATED_QUERIES_2", {"restriction": {}})]
         session = FakeSession(widgets, CMP_MULTILINE, CMP_GEO)
-        monkeypatch.setattr(_http, "_session", session)
+        monkeypatch.setattr(_http, "_sessions", {"": session})
         out = _http._fetch_comparison_http(
             ["coffee", "tea"], "US", "today 12-m", 0, False, want_related=True
         )
@@ -180,7 +180,7 @@ class TestDirectResults:
 
     def test_comparison_uses_the_combined_map_and_reads_related_per_keyword(self, monkeypatch):
         session = FakeSession(COMPARISON_WIDGETS, CMP_MULTILINE, CMP_GEO)
-        monkeypatch.setattr(_http, "_session", session)
+        monkeypatch.setattr(_http, "_sessions", {"": session})
         out = _http._fetch_comparison_http(
             ["coffee", "tea"], "US", "today 12-m", 0, True, want_related=True
         )
@@ -198,7 +198,7 @@ class TestDirectResults:
 
     def test_comparison_minimal_and_variants(self, monkeypatch):
         session = FakeSession(COMPARISON_WIDGETS, CMP_MULTILINE, CMP_GEO)
-        monkeypatch.setattr(_http, "_session", session)
+        monkeypatch.setattr(_http, "_sessions", {"": session})
         minimal = _http._fetch_comparison_http(["coffee", "tea"], "US", "today 12-m", 0, False)
         assert set(minimal) == {"interest_over_time", "averages"}
         full = _http._fetch_comparison_http(
@@ -207,16 +207,18 @@ class TestDirectResults:
         assert full["region_variants"]["|1"][0]["geo_name"] == "Wyoming"
 
     def test_missing_widgets(self, monkeypatch):
-        monkeypatch.setattr(_http, "_session", FakeSession(widgets=SINGLE_WIDGETS[:1]))
+        monkeypatch.setattr(_http, "_sessions", {"": FakeSession(widgets=SINGLE_WIDGETS[:1])})
         out = _http._fetch_explore_http("coffee", "US", "today 12-m", 0, True, True)
         assert out["interest_by_region"] == [] and out["related_queries"] == {
             "top": [],
             "rising": [],
         }
-        monkeypatch.setattr(_http, "_session", FakeSession(COMPARISON_WIDGETS[:1], CMP_MULTILINE))
+        monkeypatch.setattr(
+            _http, "_sessions", {"": FakeSession(COMPARISON_WIDGETS[:1], CMP_MULTILINE)}
+        )
         cmp_out = _http._fetch_comparison_http(["coffee", "tea"], "US", "today 12-m", 0, True)
         assert cmp_out["interest_by_region"] == []
-        monkeypatch.setattr(_http, "_session", FakeSession(widgets=SINGLE_WIDGETS[1:]))
+        monkeypatch.setattr(_http, "_sessions", {"": FakeSession(widgets=SINGLE_WIDGETS[1:])})
         with pytest.raises(DownloadError, match="interest-over-time"):
             _http._fetch_explore_http("coffee", "US", "today 12-m", 0, False, False)
 
@@ -226,16 +228,11 @@ class TestDirectResults:
 
 class TestDirectFailures:
     @pytest.mark.parametrize("status", [429, 403])
-    def test_refusal_raises_and_pauses(self, monkeypatch, status):
+    def test_refusal_raises_and_keeps_the_session(self, monkeypatch, status):
         session = FakeSession(overrides={"explore": _Response(status, text="")})
-        monkeypatch.setattr(_http, "_session", session)
+        monkeypatch.setattr(_http, "_sessions", {"": session})
         with pytest.raises(RateLimitError, match=str(status)):
             _http._fetch_explore_http("coffee", "US", "today 12-m", 0, False, False)
-        assert not _http._available()
-        with pytest.raises(RateLimitError, match="paused"):
-            _http._fetch_explore_http("coffee", "US", "today 12-m", 0, False, False)
-        assert len(session.calls) == 1  # paused: Google was not asked again
-        monkeypatch.setattr(_http, "_paused_until", 0.0)
         session.overrides = {}
         assert _http._fetch_explore_http("coffee", "US", "today 12-m", 0, False, False)
 
@@ -243,36 +240,36 @@ class TestDirectFailures:
         "response, error",
         [
             (_Response(500, text="oops"), DownloadError),
+            (_Response(400, text="bad"), InvalidParameterError),
             (_Response(text="<html>not json</html>"), ParseError),
             (_Response(text="[1, 2]"), ParseError),
             (_Response(body={"no": "widgets"}), ParseError),
         ],
     )
     def test_bad_explore_answers(self, monkeypatch, response, error):
-        monkeypatch.setattr(_http, "_session", FakeSession(overrides={"explore": response}))
+        monkeypatch.setattr(_http, "_sessions", {"": FakeSession(overrides={"explore": response})})
         with pytest.raises(error):
             _http._fetch_explore_http("coffee", "US", "today 12-m", 0, False, False)
-        assert _http._available()  # only refusals pause
 
     def test_network_failure(self, monkeypatch):
         session = MagicMock()
         session.request.side_effect = requests.ConnectionError("down")
-        monkeypatch.setattr(_http, "_session", session)
+        monkeypatch.setattr(_http, "_sessions", {"": session})
         with pytest.raises(DownloadError, match="ConnectionError"):
             _http._fetch_explore_http("coffee", "US", "today 12-m", 0, False, False)
 
     def test_widget_without_token(self, monkeypatch):
         broken = [{"id": "TIMESERIES", "request": {}}]
-        monkeypatch.setattr(_http, "_session", FakeSession(widgets=broken))
+        monkeypatch.setattr(_http, "_sessions", {"": FakeSession(widgets=broken)})
         with pytest.raises(ParseError, match="token"):
             _http._fetch_explore_http("coffee", "US", "today 12-m", 0, False, False)
 
-    def test_refused_region_view_is_none_and_stops_further_views(self, monkeypatch):
+    def test_refused_region_view_is_none(self, monkeypatch):
         session = FakeSession()
-        monkeypatch.setattr(_http, "_session", session)
+        monkeypatch.setattr(_http, "_sessions", {"": session})
         real_request = session.request
 
-        def refuse_dma(method, url, params=None, timeout=None):
+        def refuse_dma(method, url, params=None, timeout=None, proxies=None):
             if url.endswith("comparedgeo") and json.loads(params["req"]).get("resolution") == "DMA":
                 session.calls.append({"endpoint": "comparedgeo", "refused": True})
                 return _Response(429, text="")
@@ -289,8 +286,8 @@ class TestDirectFailures:
             region_variants=[("DMA", False), ("", True)],
         )
         assert out["interest_by_region"] == _parse_comparedgeo(GEO)  # main data kept
-        assert out["region_variants"] == {"DMA|0": None, "|1": None}
-        assert sum(1 for c in session.calls if c["endpoint"] == "comparedgeo") == 2
+        assert out["region_variants"] == {"DMA|0": None, "|1": _parse_comparedgeo(GEO_LOW_VOLUME)}
+        assert sum(1 for c in session.calls if c["endpoint"] == "comparedgeo") == 3
 
 
 # --- session and timezone --------------------------------------------------------------- #
@@ -306,10 +303,10 @@ class TestSessionAndTimezone:
                 self.got = []
                 created.append(self)
 
-            def get(self, url, timeout=None):
+            def get(self, url, timeout=None, proxies=None):
                 self.got.append(url)
 
-        monkeypatch.setattr(_http, "_session", None)
+        monkeypatch.setattr(_http, "_sessions", {})
         monkeypatch.setattr(_http.requests, "Session", Session)
         first = _http._get_session()
         assert _http._get_session() is first and len(created) == 1
@@ -321,12 +318,13 @@ class TestSessionAndTimezone:
             def __init__(self):
                 self.headers = {}
 
-            def get(self, url, timeout=None):
+            def get(self, url, timeout=None, proxies=None):
                 raise requests.ConnectionError("offline")
 
-        monkeypatch.setattr(_http, "_session", None)
+        monkeypatch.setattr(_http, "_sessions", {})
         monkeypatch.setattr(_http.requests, "Session", Session)
         assert isinstance(_http._get_session(), Session)
+        assert _http._sessions == {}  # without a cookie it could never be accepted: start over
 
     @pytest.mark.parametrize(
         "gmtoff, expected", [(10800, -180), (-18000, 300), (19800, -330), (0, 0)]
@@ -420,12 +418,12 @@ class TestPublicEngineOption:
                 call()
         assert not browser.called and not cmp_browser.called
 
-    def test_default_is_the_browser(self):
-        with patch("trendspyg.explore._fetch_explore", return_value=FAKE_FETCH) as browser, patch(
-            "trendspyg.explore._fetch_explore_http"
+    def test_default_asks_directly(self):
+        with patch("trendspyg.explore._fetch_explore") as browser, patch(
+            "trendspyg.explore._fetch_explore_http", return_value=FAKE_FETCH
         ) as direct:
             download_google_trends_interest_over_time("coffee")
-        assert browser.called and not direct.called
+        assert direct.called and not browser.called
 
     def test_auto_serves_the_explore_envelope_directly(self):
         with patch("trendspyg.explore._fetch_explore") as browser, patch(

@@ -152,23 +152,23 @@ class TestRememberSession:
         driver = MagicMock()
         driver.get_cookies.return_value = GOOGLE
         path = str(tmp_path / "jar.json")
-        _remember_session(driver, path, "ready", had_jar=False)
+        _remember_session(driver, path, "ready", jar_refused=False)
         assert _load_cookies(path) == GOOGLE
 
-    def test_blocked_with_a_jar_forgets_it(self, tmp_path):
+    def test_a_jar_refused_for_too_long_is_forgotten(self, tmp_path):
         p = tmp_path / "jar.json"
         p.write_text(json.dumps(GOOGLE), encoding="utf-8")
-        _remember_session(MagicMock(), str(p), "blocked", had_jar=True)
+        _remember_session(MagicMock(), str(p), "blocked", jar_refused=True)
         assert not p.exists()
 
     @pytest.mark.parametrize(
-        "status,had_jar", [("blocked", False), ("throttled", True), ("timeout", True)]
+        "status,jar_refused", [("blocked", False), ("throttled", True), ("timeout", True)]
     )
-    def test_other_outcomes_leave_the_jar_alone(self, tmp_path, status, had_jar):
+    def test_other_outcomes_leave_the_jar_alone(self, tmp_path, status, jar_refused):
         p = tmp_path / "jar.json"
         p.write_text(json.dumps(GOOGLE), encoding="utf-8")
         driver = MagicMock()
-        _remember_session(driver, str(p), status, had_jar=had_jar)
+        _remember_session(driver, str(p), status, jar_refused=jar_refused)
         assert _load_cookies(str(p)) == GOOGLE
         driver.get_cookies.assert_not_called()
 
@@ -197,7 +197,7 @@ class TestEngineWiring:
         assert events[0] == ("get", "https://trends.google.com/")
         assert events[1:3] == [("cookie", "NID"), ("cookie", "_ga")]
         assert events[3][0] == "get" and "explore?" in events[3][1]
-        remember.assert_called_once_with(driver, str(p), "blocked", True)
+        remember.assert_called_once_with(driver, str(p), "blocked", False)
 
     @patch("trendspyg.explore._engine.time.sleep")
     @patch("trendspyg.explore._engine._remember_session")
@@ -253,7 +253,7 @@ class TestEngineWiring:
         assert events[0] == ("get", "https://trends.google.com/")
         assert events[1:3] == [("cookie", "NID"), ("cookie", "_ga")]
         assert "explore?" in events[3][1]
-        remember.assert_called_once_with(driver, str(p), "blocked", True)
+        remember.assert_called_once_with(driver, str(p), "blocked", False)
 
 
 class TestPublicArgument:
@@ -270,9 +270,28 @@ class TestPublicArgument:
         assert mock_fetch.call_args.kwargs["cookie_path"] == str(tmp_path / "jar.json")
 
     @patch("trendspyg.explore._fetch_explore", return_value=FAKE_FETCH)
-    def test_off_by_default(self, mock_fetch):
+    def test_on_by_default_and_can_be_turned_off(self, mock_fetch):
         download_google_trends_interest_over_time("bitcoin")
+        assert mock_fetch.call_args.kwargs["cookie_path"] == os.environ["TRENDSPYG_COOKIES"]
+        download_google_trends_interest_over_time("bitcoin", cookies=False)
         assert mock_fetch.call_args.kwargs["cookie_path"] is None
+
+    def test_off_writes_no_file(self, monkeypatch, tmp_path):
+        """The promise made to anyone who turns it off, with a real session object."""
+        from trendspyg.explore import _http
+
+        monkeypatch.setattr(_http, "_sessions", {})
+        jar = os.environ["TRENDSPYG_COOKIES"]
+
+        def visit(self, url, **kwargs):
+            self.cookies.set("NID", "anonymous", domain=".google.com", path="/")
+
+        with patch("requests.Session.get", visit), patch("requests.Session.request") as request:
+            request.return_value = MagicMock(status_code=500)
+            for cookies, written in ((False, False), ("disk", True)):
+                with pytest.raises(trendspyg.DownloadError):
+                    download_google_trends_interest_over_time("x", engine="http", cookies=cookies)
+                assert os.path.exists(jar) is written
 
     @patch("trendspyg.explore._fetch_comparison", return_value=FAKE_COMPARISON)
     def test_comparison_threads_it_too(self, mock_fetch, monkeypatch, tmp_path):

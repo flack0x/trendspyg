@@ -142,6 +142,39 @@ def _parse_multiline_comparison(
     return points, averages
 
 
+def _parse_multirange(
+    data: Dict[str, Any], labels: List[str]
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Parse ``widgetdata/multirange``: one line per compared time range, on one scale.
+
+    As :func:`_parse_multiline_comparison`, plus ``dates`` (``{label: ISO8601}``)
+    and ``periods`` (``{label: Google's own wording}``), because the lines share a
+    position, not a date. ``date`` is the first line's.
+    """
+    points: List[Dict[str, Any]] = []
+    for entry in data.get("default", {}).get("timelineData", []) or []:
+        cells = dict(zip(labels, entry.get("columnData") or []))
+        dates = {
+            label: _epoch_to_iso(cell["time"]) if cell.get("time") else ""
+            for label, cell in cells.items()
+        }
+        points.append(
+            {
+                "date": dates.get(labels[0], ""),
+                "values": {label: int(cells.get(label, {}).get("value") or 0) for label in labels},
+                "is_partial": any(bool(cell.get("isPartial")) for cell in cells.values()),
+                "dates": dates,
+                "periods": {
+                    label: str(cell.get("formattedTime", "")) for label, cell in cells.items()
+                },
+            }
+        )
+    raw_averages = data.get("default", {}).get("averages") or []
+    averages = dict.fromkeys(labels, 0)
+    averages.update({label: int(value) for label, value in zip(labels, raw_averages)})
+    return points, averages
+
+
 def _parse_comparedgeo_comparison(
     data: Dict[str, Any], keywords: List[str]
 ) -> List[Dict[str, Any]]:

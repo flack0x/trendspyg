@@ -50,11 +50,11 @@ class TestAsyncValidation:
 
     async def test_async_geo_case_insensitive(self):
         """Test async geo is case insensitive (validation passes)"""
-        from trendspyg.rss_downloader import _validate_geo_rss
+        from trendspyg.regions import validate_geo
 
         # Just test validation, not full download
-        assert _validate_geo_rss("us") == "US"
-        assert _validate_geo_rss("Gb") == "GB"
+        assert validate_geo("us") == "US"
+        assert validate_geo("Gb") == "GB"
 
 
 class TestBatchValidation:

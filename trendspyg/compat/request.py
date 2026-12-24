@@ -18,18 +18,12 @@ Cost model -- the part that differs from pytrends:
 * The first data call after ``build_payload`` fetches everything the payload
   can give: interest over time, related queries and every supported region
   view. Later calls on the same payload are answered from memory.
-* By default (``engine="auto"``) that fetch asks Google directly, as pytrends
-  did -- a few seconds -- and if Google refuses, it opens one browser session
-  instead (roughly 10-40 seconds), which Google kept serving when it refused
-  direct requests. ``engine="browser"`` always uses the browser;
-  ``engine="http"`` never does.
-* ``related_queries()`` on a 2-5 keyword payload comes with the direct answer;
-  after a browser fallback it runs one more session per keyword, because
-  Google's comparison page does not include them.
-* Google refuses a machine after a burst: roughly 8-10 fresh browser sessions,
-  or around a hundred direct requests in half an hour when measured.
-  ``TrendReq(cache="disk", cookies="disk")`` makes repeats free and lets later
-  browser sessions arrive as a returning visitor.
+* That fetch asks Google directly, as pytrends did (a few seconds). Chrome is
+  only opened if direct requests stop working (``engine="auto"``).
+* When Google refuses (HTTP 429), the same cookie asks again for up to 80
+  seconds, after which every refusal measured had ended.
+  ``cookies="disk"`` (the default) lets later processes start with a cookie
+  Google already accepts; ``cache="disk"`` makes repeats free.
 
 What pytrends offered that is served differently or not at all is documented
 on each method and in docs/MIGRATING_FROM_PYTRENDS.md.
@@ -46,15 +40,17 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence,
 
 import requests
 
+from .. import _net
+from .. import downloader as _downloader
 from .. import explore as _explore
 from .. import keywords as _keywords
 from .. import rss_downloader as _rss
 from ..archive import _explore_cache_get_safely, _explore_cache_set_safely
-from ..config import COUNTRIES, US_STATES
-from ..downloader import validate_geo
+from ..config import CATEGORIES, COUNTRIES
 from ..exceptions import DownloadError, InvalidParameterError, ParseError, RateLimitError
 from ..explore._engine import RegionVariant, _region_variant_key
 from ..explore._parsers import _strip_xssi
+from ..regions import region_names, validate_explore_geo
 from .exceptions import CompatWarning, ResponseError, TooManyRequestsError
 
 if TYPE_CHECKING:
@@ -69,24 +65,33 @@ _RESOLUTIONS = ("COUNTRY", "REGION", "CITY", "DMA")
 _MAX_KEYWORDS = 5
 _CATEGORIES_URL = "https://trends.google.com/trends/api/explore/pickers/category"
 
-_NO_PROXIES = (
-    "proxies= is not supported by trendspyg.compat: its browser fallback would "
-    "NOT go through your proxies. To use a proxy, set the HTTPS_PROXY "
-    "environment variable and pass engine='http' (direct requests follow it and "
-    "no browser starts). Remove proxies= (and requests_args['proxies']) to continue."
+_BROWSER_NO_PROXIES = (
+    "engine='browser' cannot use proxies: Chrome would connect from this machine's "
+    "own address. Use engine='auto' or 'http'; with proxies, both send every request "
+    "through them and never start Chrome."
 )
-_NO_MULTIRANGE = (
-    "Different time ranges in one payload (pytrends' multirange) are not "
-    "supported. Call build_payload once per range and compare the results."
+#: pytrends' realtime category letters ('h' was "Top stories": everything).
+_REALTIME_CATEGORIES = {
+    "all": "all",
+    "b": "business",
+    "e": "entertainment",
+    "h": "all",
+    "m": "health",
+    "s": "sports",
+    "t": "technology",
+}
+_USE_MULTIRANGE = (
+    "This payload compares time ranges: call multirange_interest_over_time(). "
+    "(pytrends' interest_over_time() got an HTTP 400 from Google here.)"
 )
 _NO_CITY = (
-    "resolution='CITY' is not supported: Google refused city-level data for "
-    "the US when tested, and its worldwide city rows carry map coordinates "
-    "instead of region codes. Use the default level, or 'DMA' for US metro areas."
+    "resolution='CITY' is not available: Google answers it with 200 city names "
+    "and no values (tested for the US, California, the UK and worldwide). Use the "
+    "default level, or 'DMA' for US metro areas."
 )
 _NO_RELATED_TOPICS = (
-    "related_topics() returns no data: Google serves the related-topics widget "
-    "empty to automated browser sessions. Each keyword maps to "
+    "related_topics() returns no data: Google answers this request with an empty "
+    "list for automated visitors, with or without a browser. Each keyword maps to "
     "{'rising': None, 'top': None}, which is what pytrends returned when "
     "Google had no topics. related_queries() is unaffected."
 )
@@ -111,7 +116,7 @@ def _geo_for_pn(pn: Any) -> str:
             "pn must be a country such as 'united_states' or a code such as 'US'."
         )
     code = pn.strip().upper()
-    if code in COUNTRIES or code in US_STATES:
+    if code in region_names():
         return code
     geo = _PN_TO_GEO.get(_slug(pn))
     if geo is None:
@@ -148,6 +153,21 @@ def _translated(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
         raise ResponseError(str(exc)) from exc
 
 
+def _proxy_list(proxies: Any, requests_args: Optional[Dict[str, Any]]) -> List[str]:
+    """The proxies pytrends' two arguments name: a URL, a list of URLs, or requests' dict."""
+    given = proxies or (requests_args or {}).get("proxies") or []
+    if isinstance(given, dict):
+        given = [given.get("https") or given.get("http")]
+    urls = [given] if isinstance(given, str) else given
+    if not isinstance(urls, (list, tuple)) or not all(
+        isinstance(url, str) and "://" in url for url in urls
+    ):
+        raise InvalidParameterError(
+            "proxies must be proxy URLs such as ['http://user:password@host:port']."
+        )
+    return [*urls]
+
+
 def _validate_kw_list(kw_list: Any) -> List[str]:
     """Return the cleaned terms; the same rules as trendspyg's Explore functions."""
     if isinstance(kw_list, str) or not isinstance(kw_list, (list, tuple)):
@@ -157,18 +177,9 @@ def _validate_kw_list(kw_list: Any) -> List[str]:
         )
     if len(kw_list) > 1:
         return _explore._validate_comparison_keywords(kw_list)
-    if len(kw_list) != 1 or not isinstance(kw_list[0], str) or not kw_list[0].strip():
-        raise InvalidParameterError(
-            f"kw_list must hold 1-{_MAX_KEYWORDS} non-empty search terms (got {kw_list!r})."
-        )
-    term = kw_list[0].strip()
-    if "," in term:
-        raise InvalidParameterError(
-            f"Keyword {term!r} contains a comma. trendspyg reads Google's Explore "
-            "page, whose address separates keywords with commas, so a term "
-            "containing a comma cannot be requested."
-        )
-    return [term]
+    if not kw_list:
+        raise InvalidParameterError(f"kw_list must hold 1-{_MAX_KEYWORDS} search terms (got []).")
+    return [_explore._validate_keyword(kw_list[0])]
 
 
 def _epoch_seconds(iso: str) -> float:
@@ -187,7 +198,9 @@ def _ranked_frame(pandas: Any, items: Sequence[Dict[str, Any]]) -> Optional["pd.
 def _fetch_categories(hl: str) -> Dict[str, Any]:
     """Google's Explore category tree (one HTTP request, no browser)."""
     try:
-        response = requests.get(_CATEGORIES_URL, params={"hl": hl}, timeout=10.0)
+        response = requests.get(
+            _CATEGORIES_URL, params={"hl": hl}, timeout=10.0, proxies=_net.proxies()
+        )
     except requests.RequestException as exc:
         raise DownloadError("Could not retrieve the Google Trends category list.") from exc
     if response.status_code in (403, 429):
@@ -214,15 +227,17 @@ class TrendReq:
         geo: Default region code for ``build_payload`` (``""`` = worldwide).
         timeout, retries, backoff_factor: Accepted for compatibility; not
             applied. trendspyg uses its own timeouts and reload ladder.
-        proxies: Must be empty. Proxies are refused rather than silently
-            ignored, because requests would come from this machine.
-        requests_args: Accepted for compatibility and ignored, except that a
-            ``proxies`` entry is refused for the same reason.
+        proxies: Proxy URLs, as in pytrends (``["http://host:port", ...]``).
+            Every request goes through them, moving on to the next one when
+            Google refuses or a proxy fails, and Chrome is never started,
+            because it would connect from this machine's own address.
+        requests_args: Accepted for compatibility and ignored, except that its
+            ``proxies`` entry works like ``proxies``.
         cache: ``False`` (default) or ``"disk"``: serve an identical recent
             payload from trendspyg's local cache with no browser session.
-        cookies: ``False`` (default) or ``"disk"``: reuse Google's session
-            cookies between sessions, so later sessions arrive as a returning
-            visitor. Keeps a Google cookie on disk.
+        cookies: ``"disk"`` (default): keep Google's anonymous visitor cookie in
+            a small file, so that later runs need not wait for a new one to
+            be accepted. ``False`` writes nothing.
         headless: Run Chrome without a window (default True).
         engine: ``"auto"`` (default): ask Google directly, as pytrends did,
             and open a browser session only if Google refuses. ``"browser"``
@@ -242,13 +257,14 @@ class TrendReq:
         requests_args: Optional[Dict[str, Any]] = None,
         *,
         cache: Union[bool, str] = False,
-        cookies: Union[bool, str] = False,
+        cookies: Union[bool, str] = "disk",
         headless: bool = True,
         engine: str = "auto",
     ) -> None:
         _pandas()
-        if proxies or (requests_args and "proxies" in requests_args):
-            raise InvalidParameterError(_NO_PROXIES)
+        self._proxies = _proxy_list(proxies, requests_args)
+        if self._proxies and engine == "browser":
+            raise InvalidParameterError(_BROWSER_NO_PROXIES)
         if not isinstance(geo, str):
             raise InvalidParameterError(
                 "geo must be one region code such as 'US' or '' (worldwide); "
@@ -257,9 +273,11 @@ class TrendReq:
         self._use_disk_cache = _explore._validate_explore_cache(cache, None)
         self._cookie_path = _explore._validate_explore_cookies(cookies)
         self._engine = _explore._validate_engine(engine)
+        if self._proxies:
+            self._engine = "http"
         self.hl = hl
         self.tz = tz
-        self.geo = validate_geo(geo) if geo else ""
+        self.geo = validate_explore_geo(geo)
         self.kw_list: List[str] = []
         self.timeout = timeout
         self.proxies = proxies
@@ -268,6 +286,8 @@ class TrendReq:
         self.requests_args = requests_args or {}
         self.headless = headless
         self._keywords: List[str] = []
+        self._labels: List[str] = []
+        self._ranges: List[str] = []
         self._cat = 0
         self._timeframe = "today 5-y"
         self._gprop = ""
@@ -288,18 +308,14 @@ class TrendReq:
         """Set the keywords, category, time range, region and property to analyze.
 
         Validated here, before any browser starts. No request is made until a
-        data method is called. Differences from pytrends: a list of time ranges
-        (multirange) raises NotImplementedError, and a keyword containing a
-        comma is refused.
+        data method is called. ``timeframe`` may be a list with one date range
+        per keyword, all equally long, as in pytrends; repeat a keyword to
+        compare it with itself. ``multirange_interest_over_time`` reads it.
         """
         if gprop not in _GPROPS:
             raise ValueError(
                 "gprop must be empty (to indicate web), images, news, youtube, or froogle"
             )
-        if isinstance(timeframe, list):
-            raise NotImplementedError(_NO_MULTIRANGE)
-        if not isinstance(timeframe, str) or not timeframe.strip():
-            raise InvalidParameterError("timeframe must be a string such as 'today 5-y'.")
         if isinstance(cat, bool) or not isinstance(cat, int) or cat < 0:
             raise InvalidParameterError(f"cat must be a category id >= 0 (got {cat!r}).")
         if not isinstance(geo, str):
@@ -307,15 +323,42 @@ class TrendReq:
                 "geo must be one region code such as 'US' or '' (worldwide); "
                 "several regions in one payload are not supported."
             )
-        keywords = _validate_kw_list(kw_list)
-        payload_geo = geo or self.geo
-        self.geo = validate_geo(payload_geo) if payload_geo else ""
+        payload_geo = validate_explore_geo(geo or self.geo)
+        self._ranges = []
+        if isinstance(timeframe, list) and len(set(map(str, timeframe))) > 1:
+            if not isinstance(kw_list, (list, tuple)) or len(timeframe) != len(kw_list):
+                raise InvalidParameterError("Give one time range per keyword in kw_list.")
+            keywords, _, self._ranges, self._labels = _explore._comparison_columns(
+                kw_list, payload_geo, timeframe
+            )
+            timeframe = ",".join(self._ranges)
+        else:
+            if isinstance(timeframe, list) and timeframe:
+                timeframe = timeframe[0]
+            timeframe = _explore._validate_timeframe(timeframe)
+            keywords = self._labels = _validate_kw_list(kw_list)
+        self.geo = payload_geo
         self.kw_list = list(kw_list)
         self._keywords = keywords
         self._cat = cat
-        self._timeframe = timeframe.strip()
+        self._timeframe = timeframe
         self._gprop = gprop
         self._memo = {}
+
+    def _ask(self, fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+        """Run a fetch, through each configured proxy in turn until one answers."""
+        for index, proxy in enumerate(self._proxies):
+            try:
+                with _net.through(proxy):
+                    result = _translated(fn, *args, **kwargs)
+            except (TooManyRequestsError, ResponseError):
+                if index + 1 == len(self._proxies):
+                    raise
+            else:
+                # Start from the one that worked next time.
+                self._proxies = self._proxies[index:] + self._proxies[:index]
+                return result
+        return _translated(fn, *args, **kwargs)
 
     def _require_payload(self) -> None:
         if not self.kw_list:
@@ -364,22 +407,29 @@ class TrendReq:
             "region_variants": variants,
         }
         if len(keywords) == 1:
-            data = _translated(
+            data = self._ask(
                 _explore._run_engine,
                 self._engine,
                 _explore._fetch_explore,
                 _explore._fetch_explore_http,
+                direct_only=_explore._direct_only(keywords),
                 keyword=keywords[0],
                 want_related=want_related,
                 **common,
             )
         else:
-            data = _translated(
+            direct_only = _explore._direct_only(keywords)
+            direct_extra: Dict[str, Any] = {"want_related": want_related}
+            if self._ranges:
+                direct_only = "A comparison across time ranges"
+                direct_extra.update(timeframe=self._ranges, labels=self._labels)
+            data = self._ask(
                 _explore._run_engine,
                 self._engine,
                 _explore._fetch_comparison,
                 _explore._fetch_comparison_http,
-                direct_extra={"want_related": want_related},
+                direct_only=direct_only,
+                direct_extra=direct_extra,
                 keywords=keywords,
                 **common,
             )
@@ -410,6 +460,8 @@ class TrendReq:
         """
         pandas = _pandas()
         self._require_payload()
+        if self._ranges:
+            raise InvalidParameterError(_USE_MULTIRANGE)
         points = self._payload_data()["interest_over_time"]
         if not points:
             return pandas.DataFrame([])
@@ -491,7 +543,7 @@ class TrendReq:
         columns: Dict[str, List[Any]] = {}
         if inc_geo_code:
             columns["geoCode"] = [row["geo_code"] for row in rows]
-        for name, kw in zip(self.kw_list, self._keywords):
+        for name, kw in zip(self.kw_list, self._labels):
             if len(self._keywords) == 1:
                 columns[name] = [row["value"] for row in rows]
             else:
@@ -514,11 +566,13 @@ class TrendReq:
         if not self.kw_list:
             return result
         by_keyword = self._payload_data().get("related_queries_by_keyword") or {}
-        for name, kw in zip(self.kw_list, self._keywords):
+        for name, kw in zip(self.kw_list, self._labels):
             if len(self._keywords) == 1:
                 related = self._payload_data().get("related_queries") or {}
             elif kw in by_keyword:  # the direct comparison answer includes them
                 related = by_keyword[kw]
+            elif self._ranges:
+                related = {}
             else:
                 memo_key = ("related", kw)
                 if memo_key not in self._memo:
@@ -540,8 +594,31 @@ class TrendReq:
         return {name: {"rising": None, "top": None} for name in self.kw_list}
 
     def multirange_interest_over_time(self) -> "pd.DataFrame":
-        """Not supported; raises NotImplementedError."""
-        raise NotImplementedError(_NO_MULTIRANGE)
+        """Interest over the payload's time ranges, side by side on one scale, as in pytrends.
+
+        Two columns per keyword, ``"[0] coffee date"`` and ``"[0] coffee value"``;
+        the first row holds the averages.
+        """
+        pandas = _pandas()
+        self._require_payload()
+        if not self._ranges:
+            raise InvalidParameterError(
+                "Pass build_payload one time range per keyword, for example "
+                "timeframe=['2024-01-01 2024-12-31', '2025-01-01 2025-12-31']."
+            )
+        data = self._payload_data()
+        points = data["interest_over_time"]
+        if not points:
+            return pandas.DataFrame([])
+        columns: Dict[str, List[Any]] = {}
+        for index, (name, label) in enumerate(zip(self.kw_list, self._labels)):
+            columns[f"[{index}] {name} date"] = ["Average"] + [
+                point["periods"].get(label, "") for point in points
+            ]
+            columns[f"[{index}] {name} value"] = [data["averages"][label]] + [
+                point["values"][label] for point in points
+            ]
+        return pandas.DataFrame(columns)
 
     def get_historical_interest(self, *args: Any, **kwargs: Any) -> "pd.DataFrame":
         """Not provided; pytrends removed it for incorrectness before its archive."""
@@ -556,21 +633,21 @@ class TrendReq:
 
     def suggestions(self, keyword: str) -> List[Dict[str, str]]:
         """Topic suggestions for a keyword: ``[{'mid', 'title', 'type'}, ...]``."""
-        found = _translated(_keywords.get_keyword_suggestions, keyword, language=self.hl)
+        found = self._ask(_keywords.get_keyword_suggestions, keyword, language=self.hl)
         return [
             {"mid": item["mid"], "title": item["title"], "type": item["type"]} for item in found
         ]
 
     def categories(self) -> Dict[str, Any]:
         """Google's category tree (``{'children': [...], 'name', 'id'}``), as in pytrends."""
-        return _translated(_fetch_categories, self.hl)
+        return self._ask(_fetch_categories, self.hl)
 
     # ------------------------------------------------------------------ #
     # Trending now (served from Google's Trending Now RSS feed)
     # ------------------------------------------------------------------ #
 
     def _trending_now(self, geo: str) -> List[Dict[str, Any]]:
-        trends = _translated(
+        trends = self._ask(
             _rss.download_google_trends_rss,
             geo=geo,
             include_images=False,
@@ -583,7 +660,8 @@ class TrendReq:
         """Searches trending now in a country: one column (``0``) of search terms.
 
         ``pn`` takes pytrends' names (``"united_states"``, ``"japan"``) or a code.
-        Served from Google's Trending Now feed (typically 10-20 searches).
+        Served from Google's Trending Now feed, which lists at most 10 searches;
+        ``realtime_trending_searches`` gives the full list.
         """
         pandas = _pandas()
         return pandas.DataFrame([trend["trend"] for trend in self._trending_now(_geo_for_pn(pn))])
@@ -600,25 +678,36 @@ class TrendReq:
     ) -> "pd.DataFrame":
         """Trending now: ``title`` and ``entityNames`` columns, at most ``count`` rows.
 
-        Served from the Trending Now feed, which has no entity names: each
-        row's ``entityNames`` holds its search term. ``cat`` must be ``"all"``;
-        the feed has no category filter.
+        Served from Google's full Trending Now list (the past 24 hours; several
+        hundred searches for a large country). ``entityNames`` holds the
+        related searches Google groups under each one. ``cat`` takes pytrends'
+        letters (``"all"``, ``"b"``, ``"e"``, ``"h"``, ``"m"``, ``"s"``, ``"t"``)
+        or a trendspyg category name such as ``"sports"``.
         """
         pandas = _pandas()
-        if cat != "all":
+        category = _REALTIME_CATEGORIES.get(cat, cat) if isinstance(cat, str) else None
+        if category not in CATEGORIES:
             raise InvalidParameterError(
-                "cat must be 'all': the Trending Now feed has no category filter. "
-                "For categories use trendspyg.download_google_trends_csv(category=...)."
+                f"Unknown cat {cat!r}. Use one of {', '.join(_REALTIME_CATEGORIES)}, or a "
+                f"category name: {', '.join(CATEGORIES)}."
             )
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise InvalidParameterError(f"count must be a positive integer (got {count!r}).")
-        trends = self._trending_now(_geo_for_pn(pn))[:count]
+        envelope: Any = self._ask(
+            _downloader.download_google_trends_csv,
+            geo=_geo_for_pn(pn),
+            category=category,
+            normalize=True,
+            headless=self.headless,
+            engine=self._engine,
+        )
+        trends = envelope["trends"][:count]
         if not trends:
             return pandas.DataFrame([])
         return pandas.DataFrame(
             {
-                "title": [trend["trend"] for trend in trends],
-                "entityNames": [[trend["trend"]] for trend in trends],
+                "title": [trend["keyword"] for trend in trends],
+                "entityNames": [trend["related_queries"] for trend in trends],
             }
         )
 

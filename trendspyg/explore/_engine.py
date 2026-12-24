@@ -148,11 +148,9 @@ def _build_driver(headless: bool) -> webdriver.Chrome:
 def _warm_up(driver: webdriver.Chrome) -> None:
     """Visit the Trends home page once so the session carries Google's cookies.
 
-    Google answers a *cookieless* ``/trends/explore`` load from an IP it has
-    flagged with the hard 429 page at once — headed or headless, whatever the
-    driver — while the very same load succeeds after one visit to the home page,
-    which sets the ``NID`` cookie (verified 2026-08-19 on an IP that had been
-    "blocked" for three days). This is the classic pytrends warm-up. Best-effort:
+    Google refuses an ``/trends/explore`` load without its ``NID`` cookie, which
+    the home page sets, and on a busy address it also refuses a new one until it
+    is about 75 seconds old (``_await_chart`` waits for that). Best-effort:
     a failure here is ignored — the Explore load itself decides.
     """
     try:
@@ -162,19 +160,18 @@ def _warm_up(driver: webdriver.Chrome) -> None:
 
 
 def _remember_session(
-    driver: webdriver.Chrome, cookie_path: str, chart_status: str, had_jar: bool
+    driver: webdriver.Chrome, cookie_path: str, chart_status: str, jar_refused: bool
 ) -> None:
     """Cookie-jar bookkeeping once the chart settled (``cookies="disk"`` only).
 
     A session that rendered the chart is a session Google trusts — keep its
     cookies for next time (Google may have rotated them). A saved jar that was
-    answered with the hard block page is burned — forget it so the next call
-    starts as a new visitor instead of re-presenting a refused jar. Any other
-    outcome (soft-throttle, timeout) leaves the jar as it is.
+    refused for longer than any limit of Google's lasts (``jar_refused``) is no
+    good: forget it. Any other outcome leaves the jar as it is.
     """
     if chart_status == "ready":
         _save_cookies(driver, cookie_path)
-    elif chart_status == "blocked" and had_jar:
+    elif chart_status == "blocked" and jar_refused:
         _forget_cookies(cookie_path)
 
 
@@ -207,7 +204,7 @@ def _chart_errored(driver: webdriver.Chrome) -> bool:
     return "something went wrong" in source or "try again in a bit" in source
 
 
-# Google's HARD block replaces the whole Explore page. Observed live 2026-08-16
+# Google's refusal replaces the whole Explore page. Observed live 2026-08-16
 # after ~9 fresh sessions in ~10 minutes: <title>Error 429 (Too Many
 # Requests)!!1</title> + "We're sorry, but you have sent too many requests to us
 # recently. Please try again later." The "/sorry/" interstitial ("Our systems
@@ -223,7 +220,7 @@ _BLOCK_PAGE_MARKERS = (
 
 
 def _page_blocked(driver: webdriver.Chrome) -> bool:
-    """True when Google replaced the Explore page with a hard block (429/sorry)."""
+    """True when Google replaced the Explore page with a refusal (429/sorry)."""
     source = driver.page_source.lower()
     return any(marker in source for marker in _BLOCK_PAGE_MARKERS)
 
@@ -243,8 +240,10 @@ def _await_chart(
 
     Returns:
         ``"ready"`` if the interest-over-time chart rendered; ``"blocked"`` if
-        Google replaced the page with its hard 429 / "unusual traffic" block
-        (returned at once — reloading a block page only deepens the block);
+        Google still replaced the page with its 429 / "unusual traffic" page
+        after the last try (each session starts with a new cookie, which a busy
+        address must keep for about 75 s before Google answers it, so the same
+        session waits and reloads: see ``_http``);
         ``"throttled"`` if Google's soft-throttle ('try again') state was seen
         while waiting; or ``"timeout"`` if none of these happened — which
         usually means the Explore DOM changed rather than a rate-limit (so the
@@ -258,7 +257,10 @@ def _await_chart(
             if _chart_ready(driver):
                 return "ready"
             if _page_blocked(driver):
-                return "blocked"
+                if deadline is not None and deadline - time.monotonic() <= per_attempt + 5:
+                    return "blocked"
+                time.sleep(per_attempt)
+                break
             if _chart_errored(driver):
                 saw_throttle = True
                 break  # don't keep waiting on an errored widget — reload now
@@ -381,8 +383,8 @@ def _collect_widget_urls_comparison(driver: webdriver.Chrome, n_keywords: int) -
 def _raise_for_chart_status(chart_status: str, context: str) -> None:
     """Translate a non-``ready`` :func:`_await_chart` status into the right error.
 
-    ``blocked`` → RateLimitError (Google's hard 429 / "unusual traffic" block —
-    a per-IP cooldown, not a transient); ``throttled`` → RateLimitError
+    ``blocked`` → RateLimitError (Google's 429 / "unusual traffic" page outlasted
+    the tries); ``throttled`` → RateLimitError
     (Google's soft-throttle persisted); ``timeout`` → BrowserError (chart never
     rendered *and* no throttle message — the Explore DOM likely changed, so
     "wait and retry" would be bad advice).
@@ -391,13 +393,14 @@ def _raise_for_chart_status(chart_status: str, context: str) -> None:
         return
     if chart_status == "blocked":
         raise RateLimitError(
-            "Google Trends is blocking Explore requests from this IP "
+            "Google Trends kept refusing Explore requests from this address "
             "(HTTP 429 'too many requests' / 'unusual traffic' page).\n\n"
-            "This is a hard, per-IP cooldown, not a transient glitch — the "
-            "Explore endpoints allow roughly 8-10 fresh browser sessions per "
-            "hour before blocking. Solutions:\n"
-            "• Wait 30+ minutes before trying again (retrying sooner extends the block)\n"
-            "• Reuse results: cache='disk' answers identical repeat requests without a session\n"
+            "Google allows about 90 questions a minute per address, and on a busy "
+            "address it refuses any cookie younger than about 75 seconds, which "
+            "every new browser session has. Solutions:\n"
+            "• cookies='disk': reuse one cookie between runs, so it is old enough\n"
+            "• Ask again in a minute or two, with the default max_retries\n"
+            "• cache='disk' answers identical repeat requests without asking Google\n"
             "• Use the RSS path for fast, frequent real-time checks\n\n" + context
         )
     if chart_status == "throttled":
@@ -529,7 +532,7 @@ def _fetch_explore(
     by-region rows per :func:`_region_variant_key`, from the same session.
 
     Raises:
-        RateLimitError: if Google serves its hard 429 / "unusual traffic" block
+        RateLimitError: if Google keeps serving its 429 / "unusual traffic" page
             page (detected at once, no reload ladder), or the chart never
             renders because the soft-throttle persisted.
         BrowserError: if Chrome cannot start.
@@ -537,7 +540,8 @@ def _fetch_explore(
     """
     url = _build_explore_url(keyword, geo, timeframe, category, gprop)
     driver = _build_driver(headless)
-    deadline = time.monotonic() + min(90.0, max(40.0, max_load_attempts * per_attempt_wait + 20))
+    started = time.monotonic()
+    deadline = started + min(90.0, max(40.0, max_load_attempts * per_attempt_wait + 20))
     try:
         _warm_up(driver)
         jar = _load_cookies(cookie_path) if cookie_path else []
@@ -551,7 +555,9 @@ def _fetch_explore(
             driver, url, attempts=max_load_attempts, per_attempt=per_attempt_wait, deadline=deadline
         )
         if cookie_path:
-            _remember_session(driver, cookie_path, chart_status, bool(jar))
+            _remember_session(
+                driver, cookie_path, chart_status, bool(jar) and time.monotonic() - started >= 60
+            )
         _raise_for_chart_status(
             chart_status, f"Keyword: {keyword!r} | Geo: {geo} | Timeframe: {timeframe}"
         )
@@ -632,7 +638,7 @@ def _fetch_comparison(
     in :func:`_fetch_explore`.
 
     Raises:
-        RateLimitError: if Google serves its hard 429 / "unusual traffic" block
+        RateLimitError: if Google keeps serving its 429 / "unusual traffic" page
             page (detected at once, no reload ladder), or the chart never
             renders because the soft-throttle persisted.
         BrowserError: if Chrome cannot start, or the Explore DOM changed.
@@ -640,7 +646,8 @@ def _fetch_comparison(
     """
     url = _build_explore_url(",".join(keywords), geo, timeframe, category, gprop)
     driver = _build_driver(headless)
-    deadline = time.monotonic() + min(90.0, max(40.0, max_load_attempts * per_attempt_wait + 20))
+    started = time.monotonic()
+    deadline = started + min(90.0, max(40.0, max_load_attempts * per_attempt_wait + 20))
     try:
         _warm_up(driver)
         jar = _load_cookies(cookie_path) if cookie_path else []
@@ -654,7 +661,9 @@ def _fetch_comparison(
             driver, url, attempts=max_load_attempts, per_attempt=per_attempt_wait, deadline=deadline
         )
         if cookie_path:
-            _remember_session(driver, cookie_path, chart_status, bool(jar))
+            _remember_session(
+                driver, cookie_path, chart_status, bool(jar) and time.monotonic() - started >= 60
+            )
         _raise_for_chart_status(
             chart_status, f"Keywords: {keywords!r} | Geo: {geo} | Timeframe: {timeframe}"
         )

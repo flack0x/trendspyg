@@ -7,14 +7,15 @@ import requests
 
 
 @pytest.fixture(autouse=True)
-def _direct_engine_offline(request, monkeypatch):
-    """No test reaches Google through the direct Explore engine; its pause starts clear.
+def _direct_engine_offline(request, monkeypatch, tmp_path):
+    """No test reaches Google through the browser-free engines or a real Chrome.
 
-    Tests of the direct engine install their own fake session. Live tests
-    (marked ``network``) keep the real one.
+    Tests of those engines install their own fakes. Live tests (marked
+    ``network``) keep the real ones.
     """
     if request.node.get_closest_marker("network"):
         return
+    monkeypatch.setenv("TRENDSPYG_COOKIES", str(tmp_path / "default-jar.json"))
     from trendspyg.explore import _http
 
     class _Offline:
@@ -23,8 +24,25 @@ def _direct_engine_offline(request, monkeypatch):
 
         get = request
 
-    monkeypatch.setattr(_http, "_session", _Offline())
-    monkeypatch.setattr(_http, "_paused_until", 0.0)
+    class _Sessions(dict):
+        def get(self, visitor, default=None):
+            return super().get(visitor) or _Offline()
+
+    monkeypatch.setattr(_http, "_sessions", _Sessions())
+
+    def _no_chrome(*args, **kwargs):
+        raise AssertionError("a test tried to start a real Chrome")
+
+    monkeypatch.setattr("selenium.webdriver.Chrome", _no_chrome)
+    monkeypatch.setattr("trendspyg.rss_downloader._REFUSAL_WAITS", ())
+
+    from trendspyg import downloader
+    from trendspyg.exceptions import DownloadError
+
+    def _no_page(*args, **kwargs):
+        raise DownloadError("tests do not reach Google")
+
+    monkeypatch.setattr(downloader, "fetch_trending", _no_page)
 
 
 @pytest.fixture

@@ -1,13 +1,10 @@
-"""The Explore session cookie jar — make each browser session a returning visitor.
+"""The Explore cookie jar: be the same visitor in every run.
 
-Why this exists (measured 2026-08-19): once an IP has been busy, Google refuses
-*new* Explore visitors outright — the hard 429 page on the very first request,
-headed or headless, whatever the driver — while a session that carries an
-established set of Google cookies (chiefly ``NID``) is still served. Every
-trendspyg session starts from a fresh Chrome profile, so without help every
-session is a new visitor. With ``cookies="disk"`` the cookies Google issued to
-one successful session are saved to a small JSON file and injected into the
-next one, so trendspyg looks like one regular instead of a parade of strangers.
+Why this exists (measured 2026-12-24): on an address Google considers busy it
+refuses every visitor whose ``NID`` cookie is younger than about 75 seconds.
+Each new process, and each fresh Chrome profile, starts with a new cookie. With
+``cookies="disk"`` the cookie is kept in a small JSON file and presented again,
+by either engine, so at most the first run has to wait for it to age.
 
 Design choices:
 - A cookie file, not a Chrome profile directory: no profile locking, so
@@ -15,7 +12,8 @@ Design choices:
 - Only ``google.com`` / ``trends.google.com`` cookies are kept.
 - Written atomically (temp file + ``os.replace``) and, where the OS supports
   it, readable by the owner only.
-- Opt-in. Storing a Google cookie on disk is a choice the user makes.
+- On by default since 2.0.0, off with ``cookies=False``. It is the anonymous
+  cookie Google gives any visitor, not a login.
 - Best-effort everywhere: a missing, corrupt or rejected jar never fails a
   fetch — the session just proceeds as a new visitor.
 """
@@ -57,11 +55,15 @@ def _load_cookies(path: str) -> List[Dict[str, Any]]:
 
 
 def _save_cookies(driver: webdriver.Chrome, path: str) -> int:
-    """Persist the session's Google cookies atomically; return how many were written."""
+    """Persist the browser session's Google cookies; return how many were written."""
     try:
-        raw = driver.get_cookies()
+        return _write_jar(driver.get_cookies(), path)
     except WebDriverException:
         return 0
+
+
+def _write_jar(raw: List[Dict[str, Any]], path: str) -> int:
+    """Write the Google cookies among ``raw`` atomically; return how many were kept."""
     kept = [
         {k: c[k] for k in _COOKIE_FIELDS if k in c}
         for c in raw

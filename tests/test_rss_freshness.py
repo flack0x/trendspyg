@@ -16,18 +16,16 @@ from trendspyg import (
 )
 from trendspyg.cli import cli
 from trendspyg.downloader import validate_geo
-from trendspyg.rss_downloader import _validate_geo_rss
+from trendspyg.regions import validate_explore_geo
 
 XML = b"<rss><channel><item><title>coffee</title></item></channel></rss>"
 STAMP = "2026-09-01T12:00:00+00:00"
 
 
-@pytest.mark.parametrize("validate", [_validate_geo_rss, validate_geo])
+@pytest.mark.parametrize("validate", [validate_geo, validate_explore_geo])
 def test_common_uk_mistake_suggests_gb(validate):
     with pytest.raises(InvalidParameterError, match="GB"):
         validate("UK")
-    with pytest.raises(InvalidParameterError):
-        validate("")
 
 
 @pytest.fixture(autouse=True)

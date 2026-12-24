@@ -22,7 +22,7 @@ Every name in `trendspyg.__all__` — the full list:
 - **Topic lookup (1.8.0):** `get_keyword_suggestions`, returning
   `list[KeywordSuggestion]` with required string fields `mid`, `title`, `type`.
 - **Cache control:** `clear_rss_cache`, `get_rss_cache_stats`, `set_rss_cache_ttl`,
-  `clear_explore_cookies` (1.6.0) — plus the opt-in `cookies="disk"` parameter on
+  `clear_explore_cookies` (1.6.0) — plus the `cookies` parameter (`"disk"` by default since 2.0.0) on
   the three Explore functions (1.6.0)
 - **Archive (1.3.0):** `read_archive`, `get_keyword_history`, `get_archive_stats`,
   `prune_archive` — plus the opt-in `archive=` / `cache="disk"` / `db_path=`
@@ -123,16 +123,25 @@ pytrends 4.9.2's documented behavior with the differences listed in
 example `resolution="CITY"`) is a minor change. 1.9.0 is additive: the root
 API stays at 49 names and no data-schema version changes.
 
-1.9.0 also adds `engine` (last parameter, default `"browser"`) to the three
-Explore download functions. `"browser"` keeps the previous behavior; `"auto"`
-and `"http"` return the same shapes. Changing the default engine of an
-existing function would change its documented behavior, so it is reserved for
-a decision recorded in the changelog with evidence, not made silently.
-`trendspyg.compat` is new, so its `engine` default is `"auto"` from the start.
+`engine` on the three Explore functions defaults to `"auto"` since 2.0.0 (it was
+`"browser"` in 1.9.0). The evidence that the answers are the same is in
+[docs/LIMITS.md](https://github.com/flack0x/trendspyg/blob/main/docs/LIMITS.md).
+
+### 4c. What 2.0.0 changed
+
+Every exported name, parameter name, CLI command, flag and MCP tool of 1.9.0
+still exists; the root API stays at 49 names. The breaking changes are changes of
+documented behavior, listed one by one in
+[Upgrading to 2.0.0](https://github.com/flack0x/trendspyg/blob/main/docs/INTERPRETING_DATA.md#upgrading-to-200). Additions:
+`engine=` on `download_google_trends_csv`, `on_error=` on both batch functions,
+`.results` / `.errors` on exceptions, lists for `geo` / `timeframe` on the
+comparison (Python, CLI and MCP), `country` on `list_supported_options`,
+`trendspyg csv --engine`, `trendspyg explore --engine`, two `trendspyg list` types,
+and comparison schema 1.2.
 
 ### 5. Python version support
 
-The 1.x line supports **Python 3.8+** (the MCP extra requires 3.10+, as its SDK
+The 2.x line supports **Python 3.8+**, as 1.x did (the MCP extra requires 3.10+, as its SDK
 does). Dropping a Python version is a breaking change reserved for a major
 release.
 
@@ -140,8 +149,8 @@ release.
 
 Honesty about the boundary matters as much as the promise:
 
-- **Google's side of the wire.** trendspyg reads Google Trends by RSS feed and
-  browser automation. Google can change data contents, availability, throttling
+- **Google's side of the wire.** trendspyg reads Google Trends by RSS feed,
+  the requests of Google's own pages, and browser automation. Google can change data contents, availability, throttling
   behavior, or page structure at any time — that can break a data path in *any*
   release of this library, and fixes ship as patches. The contract covers what
   the library accepts and returns **when Google serves data**, not Google.
@@ -167,11 +176,11 @@ When something covered must go:
 
 ## Release discipline
 
-- **Patch (1.0.x):** bug fixes, doc changes, internal refactors, Google-breakage
+- **Patch (x.y.Z):** bug fixes, doc changes, internal refactors, Google-breakage
   repairs. No API change.
-- **Minor (1.x.0):** new functions, parameters (defaulted), schema fields,
+- **Minor (x.Y.0):** new functions, parameters (defaulted), schema fields,
   CLI flags, MCP tools. Deprecation announcements.
-- **Major (x.0.0):** anything that removes, renames, or changes documented
+- **Major (X.0.0):** anything that removes, renames, or changes documented
   behavior of a covered surface; Python-version drops.
 
 Only the latest release receives fixes (see [SECURITY.md](SECURITY.md)).

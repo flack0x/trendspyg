@@ -6,7 +6,7 @@
 [![Tests](https://github.com/flack0x/trendspyg/actions/workflows/tests.yml/badge.svg)](https://github.com/flack0x/trendspyg/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Python library for Google Trends data — real-time trending topics **and** keyword analysis over time: interest over time, related queries, interest by region, **2–5-keyword comparison** on one shared scale, and **YouTube / News / Images / Shopping** search interest (`gprop`). Ships a CLI, an **MCP server** for Claude and other AI agents, and an opt-in local **history archive**. A modern, actively-maintained alternative to the archived pytrends, with a pytrends-compatible `TrendReq`. Docs: **[flack0x.github.io/trendspyg](https://flack0x.github.io/trendspyg/)**.
+Python library for Google Trends data: what is trending now, and how interest in a keyword moves over time. Interest over time, related queries, interest by region, comparison of keywords, regions or years on one shared scale, and YouTube / News / Images / Shopping interest. Answers in seconds without a browser. Ships a CLI, an **MCP server** for Claude and other AI agents, and an opt-in local **history archive**. A maintained alternative to the archived pytrends, with a pytrends-compatible `TrendReq`. Docs: **[flack0x.github.io/trendspyg](https://flack0x.github.io/trendspyg/)**.
 
 > **Coming from pytrends?** Change the import and your code runs:
 > `from trendspyg.compat.request import TrendReq` (install `trendspyg[analysis]`).
@@ -37,42 +37,28 @@ pip install trendspyg[mcp]
 pip install trendspyg[all]
 ```
 
-## What's new in 1.9.0
+## What's new in 2.0.0
 
-**pytrends code runs on trendspyg.** `trendspyg.compat` provides pytrends
-4.9.2's `TrendReq` with the same method names, arguments and DataFrame shapes,
-checked against pytrends itself:
+We asked Google past every limit we documented. Most of them turned out to be
+ours, and are gone. What remains is listed with its evidence in
+**[Limits, tested](https://github.com/flack0x/trendspyg/blob/main/docs/LIMITS.md)**.
 
-```python
-from trendspyg.compat.request import TrendReq   # was: from pytrends.request import TrendReq
+- **No browser needed.** Keyword analysis takes about a second and the full
+  trending list 1-4 seconds. Chrome is only a fallback.
+- **No more "IP block".** On a busy address Google makes a new cookie wait
+  about 75 seconds. trendspyg now waits with the same cookie instead of giving
+  up, and keeps it between runs, so later ones are answered at once.
+- **Compare one keyword across regions or years** on one shared scale.
+- **Every region Google has:** 3,681 for keyword analysis (US metro areas
+  included) and 1,138 with a trending list, up from 176.
+- **pytrends' `multirange_interest_over_time`, `proxies=` and full
+  `realtime_trending_searches`** now work.
+- Fixed: a keyword containing a comma returned another keyword's data;
+  `prune_archive("yesterday")` deleted everything; one failed region lost a
+  whole batch; MCP clients were not told why a tool failed.
 
-pytrends = TrendReq(hl="en-US", tz=360, cache="disk", cookies="disk")
-pytrends.build_payload(["coffee"], timeframe="today 5-y")
-pytrends.interest_over_time()                    # date index, one column per keyword, isPartial
-pytrends.interest_by_region(resolution="COUNTRY", inc_low_vol=True)
-pytrends.related_queries()
-pytrends.trending_searches(pn="united_states")   # answers HTTP 404 in pytrends 4.9.2 today
-```
-
-One fetch per payload serves every later call from memory. Region views
-include low-volume regions and US metro areas (`resolution="DMA"`).
-`related_topics()` and `top_charts()` cannot be served and say so. See
-[Migrating from pytrends](https://github.com/flack0x/trendspyg/blob/main/docs/MIGRATING_FROM_PYTRENDS.md).
-
-**Faster keyword analysis, opt-in.** `engine="auto"` on the Explore functions
-asks Google directly first and starts Chrome only if Google refuses; measured
-at 1-7 s per full question against 16-33 s for a browser session.
-`engine="http"` never starts Chrome. The default stays `"browser"`;
-`trendspyg.compat` uses `"auto"`. Existing calls behave as before.
-
-### Also in 1.8.0
-
-Resolve ambiguous words before studying them: `get_keyword_suggestions("apple")`
-returns topic IDs, titles and types, including separate fruit and company
-candidates, without Chrome. Use `trendspyg suggest -k apple` from the CLI or
-`suggest_keywords` from MCP, then pass the chosen `mid` to Explore. See the
-[changelog](https://github.com/flack0x/trendspyg/blob/main/CHANGELOG.md) and
-[upgrade notes](https://github.com/flack0x/trendspyg/blob/main/docs/INTERPRETING_DATA.md#upgrading-existing-workflows).
+Upgrading from 1.x: read [what changed](https://github.com/flack0x/trendspyg/blob/main/docs/INTERPRETING_DATA.md#upgrading-to-200)
+first. Full list in the [changelog](https://github.com/flack0x/trendspyg/blob/main/CHANGELOG.md).
 
 ## Quick Start
 
@@ -94,17 +80,17 @@ for trend in env['trends'][:3]:
         print(f"  {trend['news'][0]['headline']}")
 ```
 
-### CSV Export (Comprehensive - 10s)
+### The full trending list, with filters (1-4 s, no browser)
 
 ```python
 from trendspyg import download_google_trends_csv
 
-# Get filtered trends (requires Chrome and pip install trendspyg[analysis])
-df = download_google_trends_csv(
+# Hundreds of trends for a large country; sub-regions such as "GB-ENG" work too
+trends = download_google_trends_csv(
     geo='US',
-    hours=168,            # Past 7 days
+    hours=168,            # 4, 24, 48 or 168
     category='sports',
-    output_format='dataframe'
+    output_format='dict'  # or 'dataframe', 'csv', 'json', 'parquet'
 )
 ```
 
@@ -113,10 +99,10 @@ df = download_google_trends_csv(
 ```python
 from trendspyg import download_google_trends_interest_over_time
 
-# Google's 0-100 relative-interest time series for a keyword (requires Chrome)
+# Google's 0-100 relative-interest time series for a keyword
 series = download_google_trends_interest_over_time("bitcoin", geo="US", timeframe="today 12-m")
 for point in series[-3:]:
-    print(point["date"], point["value"])   # {'date': '2026-05-31T00:00:00+00:00', 'value': 57, 'is_partial': True}
+    print(point["date"], point["value"])   # {'date': '...', 'value': 57, 'is_partial': True}
 ```
 
 ```python
@@ -129,34 +115,32 @@ print(env["related_queries"]["rising"][0])     # {'query': '...', 'formatted_val
 print(env["interest_by_region"][0])            # {'geo_code': 'US-..', 'geo_name': '..', 'value': 100}
 ```
 
-> The Explore path drives a real browser against Google's Explore page and is **rate-limit
-> sensitive** (~10–90s per call, with retries). Measured budget: **roughly 8–10 fresh
-> browser sessions in a short burst (~15 min) is enough for Google to serve its hard 429
-> block page** to that IP; trendspyg raises `RateLimitError` at once when it does (1.5.1+),
-> and recovery took anywhere from ~35 minutes to much longer in our measurements — a
-> rate-limit error means *stop for a long while*, not *retry*. Since 1.5.2 every session
-> first visits the Trends home page to pick up Google's session cookie (without it, an IP
-> Google has seen before is refused outright). Space sessions out, reuse results with
-> `cache="disk"` (no browser run), and use the RSS path for fast, frequent real-time checks
-> — never poll Explore. **Fewer refusals (1.6.0):** pass `cookies="disk"` (CLI `--cookies disk`)
-> and each session reuses Google's cookies from a small local file, so your machine looks like
-> one returning visitor — measured live: while brand-new sessions were refused with the 429
-> page, sessions carrying the saved jar were served. Opt-in (it keeps a Google cookie on disk);
-> `clear_explore_cookies()` deletes it.
+> **Google's rate limits, measured:** about 90 questions a minute from one address. An address
+> it considers busy must also present a cookie more than about 75 seconds old. trendspyg waits
+> these out (up to 80 s) and keeps the cookie in a small local file, so that only the first run
+> waits (it is the anonymous cookie any visitor gets; `cookies=False` turns this off, `clear_explore_cookies()`
+> deletes the file). For anything you run repeatedly add `cache="disk"`, which answers repeated
+> questions without asking Google.
 
-### Compare keywords — one shared 0-100 scale (new in 1.1.0)
+### Compare — one shared 0-100 scale
 
 ```python
 from trendspyg import download_google_trends_comparison
 
 # 2-5 keywords, directly comparable (single-keyword series are each scaled
-# independently by Google — only a comparison returns comparable numbers)
+# independently by Google, so only a comparison returns comparable numbers)
 env = download_google_trends_comparison(["bitcoin", "ethereum", "solana"], geo="US")
 print(env["averages"])                          # {'bitcoin': 39, 'ethereum': 7, 'solana': 5}
-print(env["interest_over_time"][-1]["values"])  # {'bitcoin': 41, 'ethereum': 6, 'solana': 4}
 print(env["interest_by_region"][0])             # {'geo_code': 'US-WY', ..., 'top_keyword': 'bitcoin'}
 
-# pytrends-style table: one column per keyword
+# One keyword in several regions, or in several years (new in 2.0.0)
+env = download_google_trends_comparison(["coffee"], geo=["US", "GB", "FR"])
+print(env["averages"])                          # {'coffee (US)': 75, 'coffee (GB)': 62, 'coffee (FR)': 9}
+env = download_google_trends_comparison(
+    ["coffee"], timeframe=["2024-01-01 2024-12-31", "2025-01-01 2025-12-31"]
+)
+
+# pytrends-style table: one column per line
 df = download_google_trends_comparison(["bitcoin", "ethereum"], output_format="dataframe")
 ```
 
@@ -171,9 +155,9 @@ for change in watch_google_trends_rss(geo="US", interval=60, events=["new", "vol
     # {'event': 'new', 'keyword': '...', 'rank': 3, 'prev_rank': None, 'volume_min': 50000, ...}
 ```
 
-> Monitoring is built on the fast RSS path, so it is safe to poll continuously (the CSV and
-> Explore paths are not). The pure `diff_trends(old, new)` helper is also exported if you
-> manage snapshots yourself.
+> Monitoring reads the RSS feed (10 trends per region; 200 feeds in 46 seconds were all
+> answered when tested), and survives failed polls. The pure `diff_trends(old, new)` helper is
+> also exported if you manage snapshots yourself.
 
 ### Async (Parallel Fetching)
 
@@ -198,10 +182,11 @@ asyncio.run(main())
 trendspyg rss --geo US
 trendspyg csv --geo US-CA --category sports --hours 168
 trendspyg explore --keyword bitcoin --output csv
-trendspyg explore -k bitcoin -k ethereum --quiet   # comparison (repeat -k 2-5 times)
+trendspyg explore -k bitcoin -k ethereum --quiet   # comparison (up to 5 lines)
+trendspyg explore -k coffee --geo US --geo GB      # one keyword, several regions
 trendspyg explore -k bitcoin --gprop youtube       # YouTube search interest (1.5.0)
 trendspyg watch --geo US --interval 60 --events new,volume_up
-trendspyg list --type countries
+trendspyg list --type regions
 ```
 
 ### MCP server — use trendspyg from Claude & AI agents (new in 0.8.0)
@@ -227,34 +212,31 @@ Claude Desktop (`claude_desktop_config.json`):
 }
 ```
 
-Nine tools: `suggest_keywords` (topic IDs and meanings without Chrome),
-`get_trending_now`, `compare_trending`, `get_trend_changes` (what changed
-since the last check), `list_supported_options`, `get_trending_history` (what WAS
-trending, from the local archive — instant) — all fast and browser-free — plus
-`get_interest_over_time`, `compare_interest_over_time` (2-5 keywords, one shared scale)
-and `get_trending_full` (drive Chrome; slower, described honestly to the agent —
-though since 1.4.0 identical repeat interest/compare questions answer instantly
-from a local disk cache).
+Nine tools: `get_trending_now` (top 10 with news), `get_trending_full` (the whole
+list with filters), `compare_trending`, `get_trend_changes` (what changed since the
+last check), `get_interest_over_time`, `compare_interest_over_time` (keywords,
+regions or date ranges on one scale), `suggest_keywords` (topic IDs and meanings),
+`get_trending_history` (what WAS trending, from the local archive) and
+`list_supported_options`. All answer in seconds without a browser, and identical
+repeats come from a local cache.
 
 ## Data Sources
 
-| | RSS | CSV | Explore |
+| | RSS | Full list (CSV) | Explore |
 |---|-----|-----|---------|
 | Answers | "what's trending now?" | "what's trending now?" | "how is interest in *X* moving?" |
-| Speed | sub-second\* | ~10s | ~10–90s (rate-limit sensitive) |
-| Output | 10–20 current trends | 480+ current trends | interest over time, related queries, regions; 2–5-keyword comparison; web / YouTube / News / Images / Shopping |
+| Speed | sub-second\* | 1-4 s | about 1 s per question\*\* |
+| Output | the top 10 trends | every trend: hundreds for a large country | interest over time, related queries, regions; comparisons; web / YouTube / News / Images / Shopping |
 | News articles | Yes | No | No |
-| Time filtering | No | Yes (4h/24h/48h/7d) | Yes (any timeframe) |
-| Category filter | No | Yes (20 categories) | Yes |
-| Requires Chrome | No | Yes | Yes |
+| Time filtering | No | Yes (4h/24h/48h/7d) | Yes (named ranges or any dates from 2004) |
+| Category filter | No | Yes (19 categories) | Yes |
+| Regions | 1,138 | 1,138 | 3,681 |
+| Chrome | Never | Only as a fallback | Only as a fallback |
 
 \* Network-dominated: ~0.2s on low-latency links, ~1.4s measured on a high-RTT
-connection; cache hits are instant. Honest measured numbers per path live in
+connection; cache hits are instant. Measured numbers live in
 [benchmarks/](https://github.com/flack0x/trendspyg/tree/main/benchmarks).
-
-> **Monitoring:** `trendspyg watch` / `watch_google_trends_rss(...)` polls the RSS path and streams
-> changes (new / dropped / volume / rank) as they happen — built on RSS, so it is safe for
-> continuous polling.
+\*\* Plus up to 80 s, once, when Google makes a new cookie wait.
 
 ### Own the history Google doesn't offer (new in 1.3.0; Explore support in 1.4.0)
 
@@ -277,19 +259,17 @@ read_archive(geo="US", start="2026-08-01")           # what WAS trending
 get_keyword_history("bitcoin")                       # first seen, rank over time
 ```
 
-The Explore path joins in 1.4.0 — and its disk cache is the bigger win there,
-because every fresh Explore fetch is a 10-40s rate-limited browser run:
+Keyword analysis can be archived and cached the same way:
 
 ```python
 from trendspyg import download_google_trends_interest_over_time
 
-# First call drives Chrome; identical calls within 24h answer instantly from disk.
+# The first call asks Google; identical calls within 24h answer instantly from disk.
 download_google_trends_interest_over_time("bitcoin", cache="disk", archive=True)
 ```
 
 ```bash
 trendspyg explore -k bitcoin --cache disk --archive
-trendspyg explore -k bitcoin --cookies disk      # be a returning visitor (1.6.0)
 trendspyg history --source explore -k bitcoin    # your keyword-research history
 ```
 
@@ -304,15 +284,15 @@ hourly RSS cadence).
 ## Features
 
 - **Real-time trending** topics (RSS + CSV paths) and **keyword analysis over time** (Explore path)
-- **Real-time monitoring** — `watch` streams trend changes as NDJSON (RSS-only, poll-safe)
+- **Real-time monitoring** — `watch` streams trend changes as NDJSON
 - **Interest over time, related queries, and interest by region** for any keyword — the core pytrends use case
-- **Multi-keyword comparison** (2-5 terms) on one shared 0-100 scale — the pytrends `kw_list` use case
+- **Comparison** of up to 5 keywords, regions or date ranges on one shared 0-100 scale
 - **Google property selection** — analyze **YouTube**, News, Images, or Shopping search interest, not just web (`gprop=`, 1.5.0)
-- **125 countries** + 51 US states, **20 categories**, **4 trending time periods** (4h, 24h, 48h, 7 days)
+- **Every region Google covers**: 3,681 for keyword analysis, 1,138 with a trending list; **19 categories**, **4 trending time periods** (4h, 24h, 48h, 7 days)
 - **Output formats**: dict, DataFrame, JSON, CSV (+ Parquet on the CSV path)
 - **Async support** for parallel fetching
-- **Built-in caching** (5-min TTL) + opt-in **disk cache** that survives restarts (1.3.0) — Explore too, with hours-scale freshness, so repeat analyses skip the 10-40s browser run (1.4.0); a cached full Explore answer also serves the plain interest-over-time question (1.6.0)
-- **Returning-visitor sessions** — opt-in `cookies="disk"` reuses Google's session cookies across Explore calls, so a busy IP keeps getting served (1.6.0)
+- **Built-in caching** (5-min TTL) + opt-in **disk cache** that survives restarts, for keyword analysis too
+- **Waits out Google's refusals** instead of failing, and keeps its cookie between runs (`cookies=False` turns that off)
 - **Historical archiving** — opt-in local SQLite archive of every fetch (all three data paths) + `trendspyg history` (1.3.0/1.4.0)
 - **Agent-ready**: typed shapes, `normalize=True`, and a JSON-native Explore schema
 - **MCP server** — `trendspyg-mcp` exposes 9 tools to Claude and any MCP client (no API key; MCP SDK v1 & v2 both supported)
@@ -329,7 +309,7 @@ for both the RSS and CSV paths — no need to learn two different shapes.
 from trendspyg import download_google_trends_rss
 
 env = download_google_trends_rss(geo='US', normalize=True)
-# {'schema_version': '1.0', 'source': 'rss', 'geo': 'US',
+# {'schema_version': '1.1', 'source': 'rss', 'geo': 'US',
 #  'fetched_at': '2026-05-22T...Z', 'count': 10, 'trends': [...]}
 
 for t in env['trends']:
@@ -375,7 +355,7 @@ clear_rss_cache()
 
 ## Stability
 
-trendspyg is **1.0** — the public API follows [semantic versioning](https://semver.org/spec/v2.0.0.html)
+The public API follows [semantic versioning](https://semver.org/spec/v2.0.0.html)
 under a written contract: what's covered (every exported name, the exception types,
 CLI commands and flags, MCP tools, the versioned data schemas), what a breaking
 change is, and how deprecations work. The honest boundary: Google's side of the
@@ -385,7 +365,7 @@ Details in [STABILITY.md](https://github.com/flack0x/trendspyg/blob/main/STABILI
 ## Requirements
 
 - Python 3.8+
-- Chrome browser (for the CSV and Explore paths; the RSS path needs no browser)
+- Chrome only if a plain request to Google stops working, or for `engine="browser"`
 
 ## License
 

@@ -25,6 +25,7 @@ from .explore import (
     download_google_trends_interest_over_time,
 )
 from .keywords import get_keyword_suggestions
+from .regions import region_names
 from .rss_downloader import download_google_trends_rss
 from .version import __version__
 
@@ -51,7 +52,7 @@ def cli() -> None:
     trendspyg - Google Trends data downloader
 
     Free, open-source tool for downloading Google Trends data.
-    Supports 125 countries, 51 US states, 20 categories.
+    Supports 125 countries, 1,013 sub-regions, 19 categories.
     """
     pass
 
@@ -224,7 +225,7 @@ def rss(
 @click.option(
     "--category",
     default="all",
-    help="Category filter (e.g., sports, tech, health)",
+    help="Category filter (e.g., sports, technology, health)",
     show_default=True,
 )
 @click.option(
@@ -234,7 +235,7 @@ def rss(
     help="Output format",
     show_default=True,
 )
-@click.option("--active-only", is_flag=True, help="Show only active/rising trends")
+@click.option("--active-only", is_flag=True, help="Only trends that have not ended")
 @click.option(
     "--sort",
     type=click.Choice(SORT_OPTIONS, case_sensitive=False),
@@ -245,9 +246,8 @@ def rss(
 @click.option(
     "--output-dir",
     type=click.Path(),
-    default="./downloads",
-    help="Output directory for files",
-    show_default=True,
+    default=None,
+    help="Folder for the csv/json/parquet file (default: ./downloads).",
 )
 @click.option(
     "--quiet",
@@ -284,6 +284,14 @@ def rss(
     default=None,
     help="Archive file (default: TRENDSPYG_DB env var, else the platform data dir).",
 )
+@click.option(
+    "--engine",
+    type=click.Choice(["auto", "http", "browser"], case_sensitive=False),
+    default="auto",
+    help="'auto' asks Google over plain HTTP and starts Chrome only if that fails; 'http' never "
+    "starts Chrome; 'browser' always does.",
+    show_default=True,
+)
 def csv(
     geo: str,
     hours: str,
@@ -291,16 +299,17 @@ def csv(
     output: str,
     active_only: bool,
     sort: str,
-    output_dir: str,
+    output_dir: Optional[str],
     quiet: bool,
     normalize: bool,
     timeout: int,
     max_retries: int,
     archive: bool,
     db: Optional[str],
+    engine: str,
 ) -> None:
     """
-    Download trends via CSV export (comprehensive, filtered).
+    Download the full Trending Now list, with filters (no browser needed).
 
     Examples:
         trendspyg csv --geo US
@@ -327,6 +336,7 @@ def csv(
             max_retries=max_retries,
             archive=archive,
             db_path=db,
+            engine=engine,
         )
 
         if normalize:
@@ -389,12 +399,19 @@ def csv(
     "on one shared 0-100 scale.",
 )
 @click.option(
-    "--geo", default="US", help="Country/region code (e.g., US, GB, US-CA)", show_default=True
+    "--geo",
+    multiple=True,
+    default=["US"],
+    help="Region code (e.g. US, GB-ENG, US-NY-501; '' = worldwide). Repeat --geo to compare "
+    "regions on one scale. All codes: trendspyg list --type explore-regions",
+    show_default=True,
 )
 @click.option(
     "--timeframe",
-    default="today 12-m",
-    help="Date range, e.g. 'today 12-m', 'today 5-y', 'now 7-d', 'all'",
+    multiple=True,
+    default=["today 12-m"],
+    help="'now 1-H|4-H|1-d|7-d', 'today 1-m|3-m|12-m|5-y', 'all' or 'YYYY-MM-DD YYYY-MM-DD'. "
+    "Repeat it to compare equally long date ranges on one scale.",
     show_default=True,
 )
 @click.option(
@@ -412,7 +429,7 @@ def csv(
     is_flag=True,
     help="Output the full Explore envelope (interest + related queries + regions) as JSON.",
 )
-@click.option("--visible", is_flag=True, help="Run the browser in visible (non-headless) mode")
+@click.option("--visible", is_flag=True, help="Show the Chrome window, if Chrome is used")
 @click.option(
     "--quiet", "-q", is_flag=True, help="Suppress banners; print only the data (pipe-safe)."
 )
@@ -420,14 +437,14 @@ def csv(
     "--max-retries",
     type=int,
     default=10,
-    help="Chart-load attempts past Google's soft-throttle.",
+    help="With --retry-wait: how long to wait while Google refuses (10 x 8 s = 80 s).",
     show_default=True,
 )
 @click.option(
     "--retry-wait",
     type=float,
     default=8.0,
-    help="Seconds to watch the chart per attempt. Worst case ~ max-retries * (retry-wait + 2s).",
+    help="Seconds per retry.",
     show_default=True,
 )
 @click.option(
@@ -439,8 +456,8 @@ def csv(
     "--cache",
     type=click.Choice(["disk", "off"], case_sensitive=False),
     default="off",
-    help="'disk' serves an identical recent request from the local archive DB with no browser "
-    "launch (fresh for 1h on 'now *' timeframes, 24h otherwise).",
+    help="'disk' serves an identical recent request from the local archive DB without asking "
+    "Google (fresh for 1h on 'now *' timeframes, 24h otherwise).",
     show_default=True,
 )
 @click.option(
@@ -457,10 +474,10 @@ def csv(
 @click.option(
     "--cookies",
     type=click.Choice(["disk", "off"], case_sensitive=False),
-    default="off",
-    help="'disk' reuses Google's session cookies across runs (a small file beside the archive "
-    "DB, or TRENDSPYG_COOKIES) so each browser session is a returning visitor — Google refuses "
-    "new visitors first when an IP has been busy. Opt-in: keeps a Google cookie on disk.",
+    default="disk",
+    help="'disk' keeps Google's anonymous visitor cookie between runs (a small file beside the "
+    "archive DB, or TRENDSPYG_COOKIES), because on a busy address Google makes every new one "
+    "wait about 75 seconds. 'off' writes nothing.",
     show_default=True,
 )
 @click.option(
@@ -471,10 +488,18 @@ def csv(
     "YouTube search, or froogle (Google Shopping).",
     show_default=True,
 )
+@click.option(
+    "--engine",
+    type=click.Choice(["auto", "http", "browser"], case_sensitive=False),
+    default="auto",
+    help="'auto' asks Google directly and starts Chrome only if that fails; 'http' never "
+    "starts Chrome; 'browser' always does.",
+    show_default=True,
+)
 def explore(
     keywords: tuple,
-    geo: str,
-    timeframe: str,
+    geo: tuple,
+    timeframe: tuple,
     category: int,
     output: str,
     full: bool,
@@ -488,36 +513,39 @@ def explore(
     db: Optional[str],
     cookies: str,
     gprop: str,
+    engine: str,
 ) -> None:
     """
     Analyze a keyword over time (interest over time, related queries, regions).
 
-    Pass -k more than once (2-5 terms) to *compare* keywords on one shared
-    0-100 scale — the output is then the comparison envelope (values keyed by
-    keyword + averages + per-region winners); --full is implied.
+    Repeat -k, --geo or --timeframe (up to 5 lines) to *compare* keywords,
+    regions or date ranges on one shared 0-100 scale: the output is then the
+    comparison envelope (values per line, averages, per-region winners).
 
-    Note: this drives a real browser against Google's Explore page and is
-    rate-limit sensitive (~10-90s, may retry). Use it for analysis, not
-    high-frequency polling — use `rss` for fast real-time checks.
+    About a second per question. Google allows roughly 90 a minute from one
+    address, and makes a new cookie wait about 75 seconds when that address
+    is busy; the cookie is kept, so only the first run waits.
 
     Examples:
         trendspyg explore --keyword bitcoin
         trendspyg explore -k "taylor swift" --timeframe "today 5-y" --output csv
         trendspyg explore -k bitcoin --full --quiet | jq .
         trendspyg explore -k bitcoin -k ethereum -k solana --quiet | jq .averages
+        trendspyg explore -k coffee --geo US --geo GB --quiet | jq .averages
         trendspyg explore -k bitcoin --cache disk --archive
     """
-    if len(keywords) > 1:
-        # Comparison mode: 2-5 keywords on one shared relative scale.
+    where, when = ", ".join(geo), ", ".join(timeframe)
+    if max(len(keywords), len(geo), len(timeframe)) > 1:
+        # Comparison mode: 2-5 lines on one shared relative scale.
         if not quiet and not full:
-            click.echo(f"Comparing {', '.join(keywords)} ({geo}, {timeframe})...")
+            click.echo(f"Comparing {', '.join(keywords)} ({where}, {when})...")
         try:
             # [*keywords], not list(keywords) — the `list` click command shadows
             # the builtin in this module's namespace.
             result = download_google_trends_comparison(
                 [*keywords],
-                geo=geo,
-                timeframe=timeframe,
+                geo=[*geo] if len(geo) > 1 else geo[0],
+                timeframe=[*timeframe] if len(timeframe) > 1 else timeframe[0],
                 category=category,
                 headless=not visible,
                 output_format=cast(Any, output),
@@ -529,6 +557,7 @@ def explore(
                 archive=archive,
                 db_path=db,
                 gprop=gprop.lower(),
+                engine=engine.lower(),
             )
             result = cast(Any, result)
             if output == "dataframe":
@@ -544,7 +573,7 @@ def explore(
 
     keyword = keywords[0]
     if not quiet and not full:
-        click.echo(f"Analyzing '{keyword}' ({geo}, {timeframe})...")
+        click.echo(f"Analyzing '{keyword}' ({where}, {when})...")
 
     try:
         if full:
@@ -552,8 +581,8 @@ def explore(
 
             env = download_google_trends_explore(
                 keyword,
-                geo=geo,
-                timeframe=timeframe,
+                geo=geo[0],
+                timeframe=timeframe[0],
                 category=category,
                 headless=not visible,
                 max_retries=max_retries,
@@ -564,14 +593,15 @@ def explore(
                 archive=archive,
                 db_path=db,
                 gprop=gprop.lower(),
+                engine=engine.lower(),
             )
             click.echo(_json.dumps(env, indent=2, default=str))
             return
 
         result = download_google_trends_interest_over_time(
             keyword,
-            geo=geo,
-            timeframe=timeframe,
+            geo=geo[0],
+            timeframe=timeframe[0],
             category=category,
             headless=not visible,
             output_format=cast(Any, output),
@@ -583,6 +613,7 @@ def explore(
             archive=archive,
             db_path=db,
             gprop=gprop.lower(),
+            engine=engine.lower(),
         )
 
         result = cast(Any, result)
@@ -810,7 +841,10 @@ def history(
 @click.option(
     "--type",
     "list_type",
-    type=click.Choice(["countries", "states", "categories", "hours"], case_sensitive=False),
+    type=click.Choice(
+        ["countries", "states", "regions", "explore-regions", "categories", "hours"],
+        case_sensitive=False,
+    ),
     required=True,
     help="Type of list to show",
 )
@@ -820,17 +854,17 @@ def list(list_type: str) -> None:
 
     Examples:
         trendspyg list --type countries
-        trendspyg list --type states
+        trendspyg list --type regions           (countries and sub-regions with trends)
+        trendspyg list --type explore-regions   (every region `explore` accepts)
         trendspyg list --type categories
     """
-    if list_type == "countries":
-        click.echo(f"\nAvailable Countries ({len(COUNTRIES)}):\n")
-        for code, name in sorted(COUNTRIES.items()):
-            click.echo(f"  {code:4} - {name}")
-
-    elif list_type == "states":
-        click.echo(f"\nAvailable US States ({len(US_STATES)}):\n")
-        for code, name in sorted(US_STATES.items()):
+    names = {"countries": COUNTRIES, "states": US_STATES}.get(list_type)
+    title = {"countries": "Countries", "states": "US States"}.get(list_type, "Regions")
+    if list_type in ("regions", "explore-regions"):
+        names = region_names(explore=list_type == "explore-regions")
+    if names is not None:
+        click.echo(f"\nAvailable {title} ({len(names)}):\n")
+        for code, name in sorted(names.items()):
             click.echo(f"  {code:8} - {name}")
 
     elif list_type == "categories":
@@ -856,19 +890,21 @@ def info() -> None:
     click.echo("\nSupported Options:")
     click.echo(f"  Countries:  {len(COUNTRIES)}")
     click.echo(f"  US States:  {len(US_STATES)}")
+    click.echo(f"  Regions with a Trending Now list: {len(region_names()):,}")
+    click.echo(f"  Regions for keyword analysis:     {len(region_names(explore=True)):,}")
     click.echo(f"  Categories: {len(CATEGORIES)}")
     click.echo(f"  Time Periods: {len(TIME_PERIODS)}")
     click.echo(f"  Sort Options: {len(SORT_OPTIONS)}")
     click.echo("\nData Sources:")
-    click.echo("  RSS:      Fast (typically 0.2-2s), rich media, ~10-20 current trends")
-    click.echo("  CSV:      Comprehensive (10s), filtered, ~480+ current trends")
+    click.echo("  RSS:      Fast (typically 0.2-2s), news and images, at most 10 trends")
+    click.echo("  CSV:      The full list (1-4s, no browser), filters; hundreds of trends")
     click.echo("  Explore:  Keyword analysis over time (interest, related, regions)")
     click.echo("  Watch:    Continuous RSS monitoring (trendspyg watch)")
     click.echo("\n" + "=" * 60)
 
 
 @cli.command()
-@click.option("--keyword", "-k", required=True, help="Text to look up, e.g. apple.")
+@click.option("--keyword", "-k", required=True, help="Text to look up, e.g. 'apple company'.")
 @click.option("--language", default="en-US", show_default=True, help="Language of topic labels.")
 @click.option(
     "--cache/--no-cache", default=True, help="Reuse lookups in this process for one hour."
@@ -878,7 +914,8 @@ def suggest(keyword: str, language: str, cache: bool, timeout: float) -> None:
     """Find topic IDs and meanings without Chrome. Prints a JSON list.
 
     Choose a candidate's mid explicitly, then use it with explore -k.
-    Suggestions are not a popularity ranking; [] means no candidates.
+    Suggestions are not a popularity ranking; [] means no candidates. Google's
+    lookup fails for some common words: add a describing one ('apple fruit').
     """
     try:
         result = get_keyword_suggestions(keyword, language, cache=cache, timeout=timeout)

@@ -8,6 +8,7 @@ A single live end-to-end test is marked ``network`` and skipped by default.
 """
 
 import json
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -490,14 +491,21 @@ class TestExploreEngineOffline:
         assert _page_blocked(driver) is False  # soft-throttle is a different state
 
     @patch("trendspyg.explore._engine.time.sleep")
-    def test_await_chart_blocked_returns_at_once_without_reloading(self, mock_sleep):
+    def test_await_chart_blocked_only_after_the_last_try(self, _sleep):
         driver = MagicMock()
         driver.find_elements.return_value = []  # no chart
         driver.page_source = self._BLOCK_PAGE_429
-        status = _await_chart(driver, "url", attempts=10, per_attempt=8.0)
-        assert status == "blocked"
-        driver.get.assert_not_called()  # never reloads a block page
-        mock_sleep.assert_not_called()  # and never sits out the ladder
+        assert _await_chart(driver, "url", attempts=10, per_attempt=8.0) == "blocked"
+        assert driver.get.call_count == 10
+
+    @patch("trendspyg.explore._engine.time.sleep")
+    def test_await_chart_blocked_stops_when_the_time_budget_would_run_out(self, mock_sleep):
+        driver = MagicMock()
+        driver.find_elements.return_value = []
+        driver.page_source = self._BLOCK_PAGE_429
+        soon = time.monotonic() + 10
+        assert _await_chart(driver, "url", attempts=10, per_attempt=8.0, deadline=soon) == "blocked"
+        mock_sleep.assert_not_called()
 
     @patch("trendspyg.explore._engine.time.sleep")
     def test_await_chart_block_seen_after_a_reload_is_still_blocked(self, _sleep):
@@ -518,8 +526,8 @@ class TestExploreEngineOffline:
         with pytest.raises(RateLimitError) as exc_info:
             _raise_for_chart_status("blocked", "Keyword: 'x'")
         msg = str(exc_info.value)
-        assert "429" in msg and "blocking" in msg.lower()
-        assert "30+ minutes" in msg  # hard cooldown, not the soft "1-2 minutes"
+        assert "429" in msg and "cookies='disk'" in msg
+        assert "30" not in msg  # the refusals measured passed within 80 seconds
         assert "Keyword: 'x'" in msg  # context preserved
 
     @patch("trendspyg.explore._engine.time.sleep")

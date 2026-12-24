@@ -2,12 +2,9 @@
 """
 Interest Over Time / Explore Example (v0.6.0+)
 
-Demonstrates the Explore path — keyword analysis over time, the data the
-archived pytrends was most used for. This drives a real (headless) Chrome
-browser and is rate-limit sensitive (~10-90s per call, may retry). Use it for
-analysis, not high-frequency polling — use the RSS path for fast real-time checks.
-
-Requires Chrome (same as the CSV path).
+Demonstrates the Explore path: keyword analysis over time, the data the archived
+pytrends was most used for. About a second per question; if Google refuses at
+first, the call waits up to 80 seconds.
 """
 
 import json

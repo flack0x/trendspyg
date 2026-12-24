@@ -123,7 +123,7 @@ class TestErrorMessages:
 
         error_msg = str(exc_info.value)
         assert "125 countries" in error_msg
-        assert "51 US states" in error_msg
+        assert "1,013 sub-regions" in error_msg
 
     def test_invalid_output_format_lists_valid_options(self):
         """Test that invalid output format lists valid options"""

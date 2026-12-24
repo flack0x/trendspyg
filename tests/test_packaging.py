@@ -36,3 +36,18 @@ def test_every_subpackage_ships_in_the_wheel():
 def test_no_listed_package_is_missing_on_disk():
     stale = _listed_packages() - _packages_on_disk()
     assert not stale, f"listed in pyproject.toml but not on disk: {sorted(stale)}"
+
+
+def test_every_data_file_ships_in_the_wheel():
+    """``_regions.json`` is read at the first validation: without it nothing works."""
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    match = re.search(
+        r"^\[tool\.setuptools\.package-data\]\s*\ntrendspyg\s*=\s*\[(.*?)\]", text, re.M
+    )
+    listed = set(re.findall(r'"([^"]+)"', match.group(1)))
+    on_disk = {
+        p.name
+        for p in (ROOT / "trendspyg").iterdir()
+        if p.is_file() and p.suffix != ".py" and p.suffix != ".pyc"
+    }
+    assert on_disk == listed

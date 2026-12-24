@@ -200,7 +200,12 @@ class ExploreEnvelope(TypedDict):
     interest_by_region: List[RegionInterest]
 
 
-class ComparisonPoint(TypedDict):
+class _ComparedRanges(TypedDict, total=False):
+    dates: Dict[str, str]
+    periods: Dict[str, str]
+
+
+class ComparisonPoint(_ComparedRanges):
     """One point in a multi-keyword comparison series (new in 1.1.0).
 
     Born JSON-safe. Values are keyed **by keyword** so no index juggling is
@@ -211,6 +216,9 @@ class ComparisonPoint(TypedDict):
         date: ISO 8601 UTC timestamp of the period start.
         values: ``{keyword: 0-100 relative interest}`` for every compared keyword.
         is_partial: ``True`` for the final, still-in-progress period.
+        dates, periods: Only when time ranges are compared (new in 2.0.0): each
+            line's own period start, and Google's wording for the period.
+            ``date`` is then the first line's.
     """
 
     date: str

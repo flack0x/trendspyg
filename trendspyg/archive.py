@@ -38,7 +38,7 @@ import sqlite3
 import sys
 import time
 import warnings
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 from .exceptions import ArchiveError, InvalidParameterError
@@ -359,14 +359,27 @@ def _disk_cache_set_safely(
 
 
 def _iso_arg(value: Union[str, datetime], name: str) -> str:
-    """Accept a datetime or ISO 8601 string; return TEXT comparable to fetched_at."""
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    raise InvalidParameterError(
-        "%s must be a datetime or a non-empty ISO 8601 string, got %r" % (name, value)
-    )
+    """Parse a datetime or ISO 8601 string; return UTC TEXT comparable to fetched_at.
+
+    Stored times are UTC text and SQLite compares them as text, so anything
+    that is not a real date must stop here: "yesterday" sorts after every
+    stored time, and ``prune_archive("yesterday")`` used to delete everything.
+    """
+    parsed: Optional[datetime] = value if isinstance(value, datetime) else None
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            parsed = datetime.fromisoformat(text[:-1] + "+00:00" if text[-1:] in "Zz" else text)
+        except ValueError:
+            pass
+    if parsed is None:
+        raise InvalidParameterError(
+            "%s must be a datetime or an ISO 8601 date or time such as '2026-08-01' or "
+            "'2026-08-01T14:30:00+00:00', got %r" % (name, value)
+        )
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
 
 
 def _snapshot_filters(
@@ -380,7 +393,7 @@ def _snapshot_filters(
     params: List[Any] = []
     if geo is not None:
         where.append("s.geo = ?")
-        params.append(geo)
+        params.append(geo.strip().upper())
     if source is not None:
         if isinstance(source, str):
             where.append("s.source = ?")
@@ -622,7 +635,7 @@ def prune_archive(
     params: List[Any] = [cutoff]
     if geo is not None:
         where.append("geo = ?")
-        params.append(geo)
+        params.append(geo.strip().upper())
     if source is not None:
         where.append("source = ?")
         params.append(source)

@@ -9,22 +9,18 @@ where is it strongest, and what do people search alongside it?"* — the
 ``interest_over_time`` / ``related_queries`` / ``interest_by_region`` data that
 the archived ``pytrends`` was most used for.
 
-How it works (and why it is reliable):
-    Google's Explore page renders three data widgets by calling internal
-    ``/trends/api/widgetdata/{multiline,relatedsearches,comparedgeo}`` endpoints
-    with freshly-minted tokens. Those endpoints aggressively rate-limit raw
-    HTTP clients (this is what broke pytrends), but a real browser session mints
-    valid tokens and carries the right cookies. So we:
+How it works:
+    Google's Explore page gets its data from ``/trends/api/explore`` (which
+    returns one token per widget) and ``/trends/api/widgetdata/...``. By default
+    trendspyg makes those same requests over plain HTTP (``_http``), about a
+    second per question. If that stops working it drives Chrome to the page and
+    replays the requests the page itself issued (``_engine``). Asked the same
+    question in the same minute, both gave identical values (106 of 106 points,
+    2026-12-24).
 
-      1. Drive headless Chrome to the Explore page (reusing trendspyg's existing
-         anti-bot Chrome flags).
-      2. Retry-reload until the time-series chart actually renders — this clears
-         the transient "Oops! Something went wrong" soft-throttle.
-      3. Read the widget request URLs the page itself issued (from Chrome's
-         performance log), then *replay* each one via an in-page ``fetch()`` so
-         the response comes back to us with the page's own session — no token
-         minting, no fragile download-button hunting.
-      4. Strip Google's anti-JSON-hijack prefix and parse the known structures.
+    Google refuses questions with HTTP 429 in two situations, both of which
+    pass within about 80 seconds if the same cookie asks again; ``_http``
+    describes them. The default settings wait that long.
 
 The returned data is JSON-safe by construction (ISO dates, int values, plain
 lists) — agent-ready without a separate ``normalize`` pass.
@@ -34,16 +30,19 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
     Dict,
+    Iterable,
     List,
     Literal,
     Optional,
     Sequence,
+    Tuple,
     Union,
     cast,
 )
@@ -52,8 +51,8 @@ if TYPE_CHECKING:
     import pandas as pd
 
 from ..archive import _explore_cache_get_safely, _explore_cache_set_safely, _store_snapshot_safely
-from ..downloader import validate_geo
 from ..exceptions import DownloadError, InvalidParameterError, ParseError, RateLimitError
+from ..regions import validate_explore_geo
 from ._cookies import _default_cookie_path, _forget_cookies
 from ._engine import (  # noqa: F401  — re-exported: tests + backward compatibility
     _await_chart,
@@ -72,7 +71,7 @@ from ._engine import (  # noqa: F401  — re-exported: tests + backward compatib
     _req_comparison_size,
     _warm_up,
 )
-from ._http import _fetch_comparison_http, _fetch_explore_http
+from ._http import _fetch_comparison_http, _fetch_explore_http, _visiting
 from ._parsers import (  # noqa: F401  — re-exported: tests + backward compatibility
     _epoch_to_iso,
     _parse_comparedgeo,
@@ -96,11 +95,32 @@ EXPLORE_SCHEMA_VERSION = "1.2"
 
 #: Bumped when the multi-keyword ComparisonEnvelope changes shape (new in 1.1.0).
 #: 1.1 (trendspyg 1.5.0): added the ``gprop`` field (Google property).
-COMPARISON_SCHEMA_VERSION = "1.1"
+#: 1.2 (trendspyg 2.0.0): one keyword can be compared across regions or time
+#: ranges; points then name their ``dates`` and ``periods`` when the ranges differ.
+COMPARISON_SCHEMA_VERSION = "1.2"
 
-#: Google's Explore UI compares at most 5 terms; the URL format uses ',' as the
-#: keyword separator, so terms containing literal commas cannot be compared.
+#: Google's own limits, measured 2026-12-24 by asking past them: a sixth term
+#: and a 101st character are HTTP 400 (characters count as UTF-16 units: 100
+#: Arabic letters pass, 100 emoji do not).
 _MAX_COMPARISON_KEYWORDS = 5
+_MAX_KEYWORD_LENGTH = 100
+
+#: Every named period Google accepts. Measured the same day: "now 2-H", "now
+#: 12-H", "now 3-d", "today 2-m", "4-m", "6-m", "1-y", "2-y" and "10-y" are HTTP 400.
+_NAMED_TIMEFRAMES = (
+    "now 1-H",
+    "now 4-H",
+    "now 1-d",
+    "now 7-d",
+    "today 1-m",
+    "today 3-m",
+    "today 12-m",
+    "today 5-y",
+    "all",
+)
+_DATE_RANGE = re.compile(
+    r"(\d{4})-(\d{1,2})-(\d{1,2})(?:T(\d{1,2}))? (\d{4})-(\d{1,2})-(\d{1,2})(?:T(\d{1,2}))?"
+)
 
 _TIMESERIES_FORMATS = ("dict", "dataframe", "json", "csv")
 
@@ -212,8 +232,8 @@ def _validate_retry_params(max_retries: int, retry_wait: float) -> None:
     """
     if max_retries < 1:
         raise InvalidParameterError(
-            f"max_retries must be >= 1 (got {max_retries}). "
-            "Each retry is one chart-load attempt; use max_retries=1 to try only once."
+            f"max_retries must be >= 1 (got {max_retries}): "
+            "max_retries x retry_wait is how long to wait while Google refuses."
         )
     if retry_wait <= 0:
         raise InvalidParameterError(
@@ -222,49 +242,119 @@ def _validate_retry_params(max_retries: int, retry_wait: float) -> None:
         )
 
 
-def _validate_comparison_keywords(keywords: Sequence[str]) -> List[str]:
-    """Validate and clean a comparison keyword list; return the stripped terms.
+def _validate_keyword(keyword: Any) -> str:
+    """Return the stripped term, or refuse what Google would."""
+    if not isinstance(keyword, str) or not keyword.strip():
+        raise InvalidParameterError(f"keyword must be a non-empty string (got {keyword!r}).")
+    term = keyword.strip()
+    length = len(term.encode("utf-16-le", "surrogatepass")) // 2
+    if length > _MAX_KEYWORD_LENGTH:
+        raise InvalidParameterError(
+            f"Google Trends accepts at most {_MAX_KEYWORD_LENGTH} characters per keyword "
+            f"(got {length})."
+        )
+    return term
 
-    Enforces what Google's comparison actually supports (verified live):
-    2-5 distinct, non-empty terms, none containing a comma (the URL separator).
-    A plain string is rejected explicitly — iterating it as characters would
-    produce a nonsense comparison.
+
+def _validate_timeframe(timeframe: Any) -> str:
+    """Return the time range, or refuse one Google would reject, before any request."""
+    text = timeframe.strip() if isinstance(timeframe, str) else ""
+    if text in _NAMED_TIMEFRAMES:
+        return text
+    match = _DATE_RANGE.fullmatch(text)
+    if match is None:
+        raise InvalidParameterError(
+            f"Invalid timeframe: {timeframe!r}. Google accepts "
+            f"{', '.join(repr(name) for name in _NAMED_TIMEFRAMES)}, a date range "
+            "('2025-01-01 2025-06-30') or an hourly range of up to about a week "
+            "('2025-01-01T00 2025-01-03T12')."
+        )
+    parts = [int(part) if part else 0 for part in match.groups()]
+    try:
+        start, end = datetime(*parts[:4]), datetime(*parts[4:])  # type: ignore[arg-type]
+    except ValueError as exc:
+        raise InvalidParameterError(f"Invalid date in timeframe {timeframe!r}: {exc}.") from None
+    if (match.group(4) is None) != (match.group(8) is None):
+        raise InvalidParameterError(f"Give both ends of {timeframe!r} an hour, or neither.")
+    if end < start:
+        raise InvalidParameterError(f"timeframe {timeframe!r} ends before it starts.")
+    if end.year < 2004:
+        # Google answers this one with a misleading HTTP 429, not a 400.
+        raise InvalidParameterError("Google Trends data starts in 2004.")
+    return text
+
+
+def _direct_only(keywords: Sequence[str]) -> str:
+    """Why these terms cannot go through Chrome (``""`` if they can).
+
+    The Explore page's address separates terms with commas, so Chrome would
+    show "paris, france" as "paris" against "france".
     """
-    if isinstance(keywords, str):
+    return "A keyword containing a comma" if any("," in kw for kw in keywords) else ""
+
+
+def _validate_comparison_keywords(keywords: Sequence[str]) -> List[str]:
+    """Validate and clean 2-5 distinct terms to compare; return them stripped.
+
+    A plain string is rejected explicitly, because iterating it as characters
+    would produce a nonsense comparison.
+    """
+    terms, _, _, _ = _comparison_columns(keywords, "", "all")
+    return terms
+
+
+def _comparison_columns(
+    keywords: Any, geo: Any, timeframe: Any
+) -> Tuple[List[str], List[str], List[str], List[str]]:
+    """Validated ``(terms, regions, time ranges, labels)``, one of each per compared line."""
+    if isinstance(keywords, str) or not isinstance(keywords, Iterable):
         raise InvalidParameterError(
             "keywords must be a list of 2-5 search terms, not a single string. "
             'Example: download_google_trends_comparison(["bitcoin", "ethereum"]). '
             "For one keyword use download_google_trends_interest_over_time."
         )
-    cleaned: List[str] = []
-    for item in keywords:
-        if not isinstance(item, str) or not item.strip():
-            raise InvalidParameterError(
-                f"Every comparison keyword must be a non-empty string (got {item!r})."
-            )
-        term = item.strip()
-        if "," in term:
-            raise InvalidParameterError(
-                f"Keyword {term!r} contains a comma. Google Trends comparisons use "
-                "the comma as the keyword separator, so terms with literal commas "
-                "cannot be compared."
-            )
-        cleaned.append(term)
-    if not 2 <= len(cleaned) <= _MAX_COMPARISON_KEYWORDS:
+    terms = [_validate_keyword(item) for item in keywords]
+    geos = [validate_explore_geo(one) for one in _as_list(geo)]
+    times = [_validate_timeframe(one) for one in _as_list(timeframe)]
+    size = max(len(terms), len(geos), len(times))
+    if not 2 <= size <= _MAX_COMPARISON_KEYWORDS:
         raise InvalidParameterError(
-            f"Pass between 2 and {_MAX_COMPARISON_KEYWORDS} keywords to compare "
-            f"(got {len(cleaned)}). Google Trends supports at most "
-            f"{_MAX_COMPARISON_KEYWORDS} comparison terms; for a single keyword "
-            "use download_google_trends_interest_over_time."
+            f"Pass between 2 and {_MAX_COMPARISON_KEYWORDS} keywords to compare (got {size}), "
+            "or one keyword with a list of regions or time ranges. Google compares at most "
+            f"{_MAX_COMPARISON_KEYWORDS}; for a single keyword use "
+            "download_google_trends_interest_over_time."
         )
-    lowered = [term.lower() for term in cleaned]
+    if any(len(values) not in (1, size) for values in (terms, geos, times)):
+        raise InvalidParameterError(
+            f"keywords ({len(terms)}), geo ({len(geos)}) and timeframe ({len(times)}) must each "
+            "hold one value, or one per compared line."
+        )
+    terms, geos, times = (
+        values * size if len(values) == 1 else values for values in (terms, geos, times)
+    )
+    if "" in geos and len(set(geos)) > 1:
+        raise InvalidParameterError("Google does not compare worldwide with single regions.")
+    names = [term.lower() for term in terms]
+    labels = []
+    for term, name, one_geo, one_time in zip(terms, names, geos, times):
+        differs = [one_geo] if len(set(geos)) > 1 else []
+        differs += [one_time] if len(set(times)) > 1 else []
+        labels.append(
+            f"{term} ({', '.join(differs)})" if names.count(name) > 1 and differs else term
+        )
+    lowered = [label.lower() for label in labels]
     if len(set(lowered)) != len(lowered):
-        duplicates = sorted({term for term in lowered if lowered.count(term) > 1})
+        duplicates = sorted({label for label in lowered if lowered.count(label) > 1})
         raise InvalidParameterError(
             f"Duplicate keyword(s) in comparison: {', '.join(duplicates)}. "
-            "Google treats comparison terms case-insensitively; list each term once."
+            "Google ignores case; list each term once, or give it different regions or "
+            "time ranges."
         )
-    return cleaned
+    return terms, geos, times, labels
+
+
+def _as_list(value: Any) -> List[Any]:
+    return list(value) if isinstance(value, (list, tuple)) else [value]
 
 
 def _validate_explore_cache(cache: Union[bool, str], cache_ttl: Optional[float]) -> bool:
@@ -291,7 +381,7 @@ def _validate_explore_cache(cache: Union[bool, str], cache_ttl: Optional[float])
 def _validate_explore_cookies(cookies: Union[bool, str]) -> Optional[str]:
     """Validate the ``cookies`` arg up-front; return the jar path, or None when off.
 
-    Mirrors ``cache``: ``False`` (default) or ``"disk"``. ``True`` and other
+    ``"disk"`` (the public default) or ``False``. ``True`` and other
     strings are rejected so the value can never mean different things.
     """
     if cookies is False:
@@ -299,9 +389,9 @@ def _validate_explore_cookies(cookies: Union[bool, str]) -> Optional[str]:
     if cookies == "disk":
         return _default_cookie_path()
     raise InvalidParameterError(
-        "Invalid cookies: %r. Use cookies='disk' to reuse Google's session cookies "
-        "across Explore calls (a small file next to the archive DB, or the "
-        "TRENDSPYG_COOKIES path), or cookies=False (default)." % (cookies,)
+        "Invalid cookies: %r. Use cookies='disk' (default) to keep Google's cookie "
+        "between runs (a small file next to the archive DB, or the "
+        "TRENDSPYG_COOKIES path), or cookies=False to write nothing." % (cookies,)
     )
 
 
@@ -334,13 +424,13 @@ def _validate_gprop(gprop: str) -> str:
     return gprop
 
 
-#: How keyword analysis reaches Google (new in 1.9.0): "browser" drives Chrome
-#: (the default); "auto" asks Google directly first and starts Chrome only if
-#: that fails; "http" asks directly and never starts Chrome.
-_ENGINES = ("browser", "auto", "http")
+#: How keyword analysis reaches Google: "auto" (the default since 2.0.0) asks
+#: directly first and starts Chrome only if that fails; "http" never starts
+#: Chrome; "browser" always does (the default in 1.9.0).
+_ENGINES = ("auto", "http", "browser")
 
-#: Arguments the direct engine understands; the rest (headless, the reload
-#: ladder, the cookie jar) belong to the browser engine alone.
+#: Arguments the direct engine's functions take; it reads the cookie jar too,
+#: and the rest (headless, the reload ladder) belong to the browser alone.
 _DIRECT_ARGS = (
     "keyword",
     "keywords",
@@ -358,9 +448,9 @@ def _validate_engine(engine: str) -> str:
     """Fail fast on an unknown engine, before any request or browser."""
     if engine not in _ENGINES:
         raise InvalidParameterError(
-            "Invalid engine: %r. Use 'browser' (default: drives Chrome), 'auto' "
-            "(direct requests first, Chrome if Google refuses) or 'http' (direct "
-            "requests only; never starts Chrome)." % (engine,)
+            "Invalid engine: %r. Use 'auto' (default: direct requests first, Chrome "
+            "if Google refuses), 'http' (direct requests only; never starts Chrome) "
+            "or 'browser' (always drives Chrome)." % (engine,)
         )
     return engine
 
@@ -370,21 +460,31 @@ def _run_engine(
     browser: Callable[..., Dict[str, Any]],
     direct: Callable[..., Dict[str, Any]],
     direct_extra: Optional[Dict[str, Any]] = None,
+    direct_only: str = "",
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Fetch with the chosen engine; ``"auto"`` uses the browser when the direct request fails.
 
     Both engines return the same shape. ``direct_extra`` carries arguments only
     the direct engine has (per-keyword related queries for comparisons).
+    ``direct_only`` names what in this question Chrome cannot ask.
     """
+    if direct_only and engine == "browser":
+        raise InvalidParameterError(
+            f"{direct_only} cannot be asked through Chrome. Use engine='auto' or 'http'."
+        )
     if engine != "browser":
         direct_kwargs = {name: value for name, value in kwargs.items() if name in _DIRECT_ARGS}
         direct_kwargs.update(direct_extra or {})
         try:
-            return direct(**direct_kwargs)
+            patience = kwargs.get("max_load_attempts", 10) * kwargs.get("per_attempt_wait", 8.0)
+            with _visiting(kwargs.get("cookie_path"), patience):
+                return direct(**direct_kwargs)
         except (RateLimitError, DownloadError, ParseError) as exc:
-            if engine == "http":
+            if engine == "http" or direct_only:
                 raise
+            if isinstance(exc, RateLimitError) and patience < 60:
+                raise  # Chrome is refused by the same rules; only a longer wait would tell more
             _logger.info("Direct Explore request failed (%s); using the browser.", exc)
     return browser(**kwargs)
 
@@ -437,7 +537,7 @@ def _explore_cache_lookup(
     timeframe / category / gprop whose widgets are a *superset* of the wanted
     ones is trimmed down and served — a ``--full`` fetch already contains the
     plain interest-over-time series (1.6.0; before, ``explore -k x --full``
-    followed by ``explore -k x`` cost a second browser session). The trimmed
+    followed by ``explore -k x`` cost a second fetch). The trimmed
     payload equals what a fresh fetch with the wanted flags would return.
     """
     exact = _explore_cache_get_safely(
@@ -479,7 +579,7 @@ def _comparison_cache_key(
 ) -> str:
     """Comparison cache key; keyword ORDER is part of it (output shape follows it)."""
     return "comparison|%s|%s|%s|%s|%s|%s" % (
-        ",".join(kw.lower() for kw in keywords),
+        json.dumps([kw.lower() for kw in keywords]),
         geo,
         timeframe,
         category,
@@ -561,8 +661,8 @@ def download_google_trends_interest_over_time(
     archive: bool = False,
     db_path: Optional[str] = None,
     gprop: str = "",
-    cookies: Union[bool, str] = False,
-    engine: str = "browser",
+    cookies: Union[bool, str] = "disk",
+    engine: str = "auto",
 ) -> Union[List[Dict[str, Any]], str, "pd.DataFrame"]:
     """Download a keyword's *interest over time* — the headline Explore metric.
 
@@ -570,24 +670,27 @@ def download_google_trends_interest_over_time(
     0-100 relative-interest index for one search term across a time range.
 
     Args:
-        keyword: Search term (e.g. ``"bitcoin"``) or a selected Google topic
-            ID from ``get_keyword_suggestions``. Topic selection is explicit.
+        keyword: Search term of up to 100 characters (Google's limit) or a
+            selected Google topic ID from ``get_keyword_suggestions``. Topic selection is explicit.
         geo: Country / sub-region code (e.g. ``"US"``, ``"GB"``, ``"US-CA"``).
-             Empty handling follows the other paths; defaults to ``"US"``.
-        timeframe: Google Trends date range string. Common values:
-            ``"today 12-m"`` (default, weekly points), ``"today 5-y"``,
-            ``"today 3-m"``, ``"now 7-d"`` (hourly), ``"now 1-H"``, ``"all"``,
-            or a custom ``"2024-01-01 2024-12-31"``.
+             Any of Google's 3,681 Explore regions, US metro areas included
+             (``"US-NY-501"``); ``""`` is worldwide. Default ``"US"``.
+        timeframe: One of the named ranges Google accepts (``"now 1-H"``,
+            ``"now 4-H"``, ``"now 1-d"``, ``"now 7-d"``, ``"today 1-m"``,
+            ``"today 3-m"``, ``"today 12-m"`` (default), ``"today 5-y"``,
+            ``"all"``), a date range from 2004 on (``"2024-01-01 2024-12-31"``)
+            or an hourly range of up to about a week
+            (``"2024-01-01T00 2024-01-03T12"``). Google has no others
+            (``"today 6-m"``, for instance, is refused): use dates.
         category: Google Trends category id (0 = all categories).
         headless: Run Chrome headless (default True).
         output_format: ``"dict"`` (default), ``"dataframe"``, ``"json"``, ``"csv"``.
-        max_retries: How many chart-load attempts (page reloads) to make past
-            Google's transient soft-throttle before raising ``RateLimitError``.
-            Default 10.
-        retry_wait: Seconds to watch the chart per attempt before reloading.
-            Default 8.0.
+        max_retries, retry_wait: Their product, 80 seconds by default, is
+            how long to wait out a refusal (HTTP 429). Every refusal measured
+            passed within that time. With Chrome, ``max_retries`` page loads
+            are watched for ``retry_wait`` seconds each.
         cache: ``False`` (default) or ``"disk"`` — serve an identical recent
-            request from the local archive DB with NO browser launch (new in
+            request from the local archive DB without asking Google (new in
             1.4.0). There is no in-memory mode; ``True`` is rejected.
         cache_ttl: Max age in seconds a cached result may be served (default:
             1 hour for ``"now *"`` timeframes, 24 hours otherwise — hourly
@@ -600,33 +703,24 @@ def download_google_trends_interest_over_time(
         gprop: Google property to analyze (new in 1.5.0): ``""``/``"web"``
             (default, web search), ``"images"``, ``"news"``, ``"youtube"``
             (YouTube search interest), or ``"froogle"`` (Google Shopping).
-        cookies: ``False`` (default) or ``"disk"`` (new in 1.6.0) — reuse
-            Google's session cookies across calls, so each browser session
-            looks like a returning visitor instead of a new one. Measured
-            2026-08-19: after a burst, Google refuses *new* visitors with its
-            hard 429 page while a session carrying an established jar is still
-            served. Stored as a small JSON file beside the archive DB (or at
-            ``TRENDSPYG_COOKIES``); a jar Google refuses is forgotten
-            automatically; ``clear_explore_cookies()`` deletes it. Opt-in
-            because it keeps a Google cookie on disk.
-        engine: How to reach Google (new in 1.9.0). ``"browser"`` (default)
-            drives Chrome, as before. ``"auto"`` asks Google directly first,
-            which takes about a second per request when Google allows it,
-            and starts Chrome only if that fails; after Google refuses, direct
-            requests pause for five minutes. ``"http"`` never starts Chrome
-            and raises ``RateLimitError`` when Google refuses. The result has
-            the same shape either way. Measured 2026-10-02: direct answers
-            repeated each other (50 of 53 values identical 40 minutes apart)
-            and carried the browser's dates and regions, but differed from a
-            browser answer by up to 7 points on the 0-100 scale, for reasons
-            not established. Direct requests follow the ``HTTPS_PROXY`` /
-            ``HTTP_PROXY`` environment variables; Chrome is not given the
-            proxy, so use ``"http"`` to keep every request on a proxy.
+        cookies: ``"disk"`` (default since 2.0.0) keeps Google's anonymous
+            visitor cookie in a small JSON file beside the archive DB (or at
+            ``TRENDSPYG_COOKIES``) and presents it in later runs. On a busy
+            address Google answers only cookies older than about 75 seconds,
+            so without it every new process may wait that long. ``False``
+            writes nothing; ``clear_explore_cookies()`` deletes the file.
+        engine: How to reach Google. ``"auto"`` (default since 2.0.0) asks
+            directly, about a second per question, and starts Chrome only if
+            that fails. ``"http"`` never starts Chrome. ``"browser"`` always
+            does (10-30 s; the default before 2.0.0). The result is the same.
+            Direct requests follow the ``HTTPS_PROXY`` / ``HTTP_PROXY``
+            environment variables; Chrome does not, so use ``"http"`` to keep
+            every request on a proxy.
 
     Returns:
         For ``"dict"``: a list of ``{'date': ISO8601, 'value': int,
         'is_partial': bool}`` points, oldest first. A keyword Google has no
-        data for comes back as a series of zeros (that is Google's own answer);
+        data for comes back empty, or as a series of zeros from Chrome;
         ``download_google_trends_explore`` flags it as ``is_empty``. Other formats render the
         same data. Every value is JSON-safe.
 
@@ -635,28 +729,25 @@ def download_google_trends_interest_over_time(
             ``output_format`` is invalid, ``max_retries`` < 1,
             ``retry_wait`` <= 0, or ``cache``/``cache_ttl``/``cookies`` is invalid.
             Validated up-front, before the browser starts.
-        RateLimitError: If Google persistently throttles the Explore data.
+        RateLimitError: If Google still refuses after the wait.
         BrowserError: If Chrome cannot start.
         DownloadError: If the data cannot be retrieved after the chart renders.
 
     Performance:
-        Drives a real browser, with retries past Google's soft-throttle.
-        Lower ``max_retries`` and ``retry_wait`` for fewer chart retries.
-        A 40-90s browser-work budget is checked between phases, with finite
-        navigation, transport and script timeouts. Browser setup/download
-        and cleanup add time; the retry settings are not a whole-call deadline.
-        Use this path for analysis and RSS for frequent real-time checks.
+        About a second; up to 80 s more while Google refuses. Google allows
+        roughly 90 questions a minute from one address. Chrome, when used,
+        works within a 40-90 s budget plus start-up.
 
     Examples:
         >>> series = download_google_trends_interest_over_time("bitcoin", geo="US")
         >>> series[-1]
         {'date': '2026-05-31T00:00:00+00:00', 'value': 57, 'is_partial': True}
     """
-    if not keyword or not keyword.strip():
-        raise InvalidParameterError("keyword must be a non-empty string.")
+    keyword = _validate_keyword(keyword)
+    timeframe = _validate_timeframe(timeframe)
     _validate_retry_params(max_retries, retry_wait)
     if output_format not in _TIMESERIES_FORMATS:
-        # Fail fast — before the ~30s browser run, not after it.
+        # Fail fast — before any request, not after it.
         raise InvalidParameterError(
             f"Invalid output_format: '{output_format}'. "
             "Must be one of: 'dict', 'dataframe', 'json', 'csv'"
@@ -665,13 +756,13 @@ def download_google_trends_interest_over_time(
     cookie_path = _validate_explore_cookies(cookies)
     gprop = _validate_gprop(gprop)
     engine = _validate_engine(engine)
-    geo = validate_geo(geo) if geo else geo
+    geo = validate_explore_geo(geo)
 
-    cache_key = _explore_cache_key(keyword.strip(), geo, timeframe, category, False, False, gprop)
+    cache_key = _explore_cache_key(keyword, geo, timeframe, category, False, False, gprop)
     if use_disk_cache:
         ttl = cache_ttl if cache_ttl is not None else _default_cache_ttl(timeframe)
         hit = _explore_cache_lookup(
-            keyword.strip(), geo, timeframe, category, False, False, gprop, ttl, db_path
+            keyword, geo, timeframe, category, False, False, gprop, ttl, db_path
         )
         if hit is not None:
             return _format_timeseries(hit["data"]["interest_over_time"], output_format)
@@ -680,7 +771,8 @@ def download_google_trends_interest_over_time(
         engine,
         _fetch_explore,
         _fetch_explore_http,
-        keyword=keyword.strip(),
+        direct_only=_direct_only([keyword]),
+        keyword=keyword,
         geo=geo,
         timeframe=timeframe,
         category=category,
@@ -700,7 +792,7 @@ def download_google_trends_interest_over_time(
     # Only fresh fetches are archived — cache hits never re-record.
     if archive:
         _store_snapshot_safely(
-            _build_explore_envelope(keyword.strip(), geo, timeframe, fetched_at, data, gprop),
+            _build_explore_envelope(keyword, geo, timeframe, fetched_at, data, gprop),
             db_path=db_path,
         )
     return _format_timeseries(data["interest_over_time"], output_format)
@@ -721,8 +813,8 @@ def download_google_trends_explore(
     archive: bool = False,
     db_path: Optional[str] = None,
     gprop: str = "",
-    cookies: Union[bool, str] = False,
-    engine: str = "browser",
+    cookies: Union[bool, str] = "disk",
+    engine: str = "auto",
 ) -> Dict[str, Any]:
     """Download the full Explore picture for a keyword in a single browser load.
 
@@ -739,14 +831,11 @@ def download_google_trends_explore(
         headless: Run Chrome headless (default True).
         include_related: Include related queries (top + rising). Default True.
         include_geo: Include interest by region. Default True.
-        max_retries: Chart-load attempts (page reloads) past the soft-throttle
-            before raising ``RateLimitError``. Default 10. A 40-90s
-            browser-work budget is checked between phases; setup/download
-            and cleanup add time. This is not a whole-call deadline.
-        retry_wait: Seconds to watch the chart per attempt before reloading.
-            Default 8.0.
+        max_retries, retry_wait: Their product, 80 seconds by default, is
+            how long to wait out a refusal; see
+            :func:`download_google_trends_interest_over_time`.
         cache: ``False`` (default) or ``"disk"`` — serve an identical recent
-            request from the local archive DB with NO browser launch (new in
+            request from the local archive DB without asking Google (new in
             1.4.0). On a hit ``fetched_at`` is the ORIGINAL fetch time, so the
             envelope stays honest about the data's age. ``True`` is rejected
             (no in-memory mode on this path).
@@ -759,18 +848,14 @@ def download_google_trends_explore(
         gprop: Google property to analyze (new in 1.5.0): ``""``/``"web"``
             (default), ``"images"``, ``"news"``, ``"youtube"``, ``"froogle"``
             (Google Shopping).
-        cookies: ``False`` (default) or ``"disk"`` (new in 1.6.0) — reuse
-            Google's session cookies across calls, so each browser session
-            looks like a returning visitor instead of a new one. Measured
-            2026-08-19: after a burst, Google refuses *new* visitors with its
-            hard 429 page while a session carrying an established jar is still
-            served. Stored as a small JSON file beside the archive DB (or at
-            ``TRENDSPYG_COOKIES``); a jar Google refuses is forgotten
-            automatically; ``clear_explore_cookies()`` deletes it. Opt-in
-            because it keeps a Google cookie on disk.
-        engine: ``"browser"`` (default), ``"auto"`` (direct requests first,
-            Chrome if they fail) or ``"http"`` (never starts Chrome); new in
-            1.9.0, see :func:`download_google_trends_interest_over_time`.
+        cookies: ``"disk"`` (default since 2.0.0) keeps Google's anonymous
+            visitor cookie in a small JSON file beside the archive DB (or at
+            ``TRENDSPYG_COOKIES``) and presents it in later runs. On a busy
+            address Google answers only cookies older than about 75 seconds,
+            so without it every new process may wait that long. ``False``
+            writes nothing; ``clear_explore_cookies()`` deletes the file.
+        engine: ``"auto"`` (default), ``"http"`` (never starts Chrome) or
+            ``"browser"``; see :func:`download_google_trends_interest_over_time`.
 
     Returns:
         ``{schema_version, source, keyword, geo, timeframe, gprop, fetched_at,
@@ -790,22 +875,22 @@ def download_google_trends_explore(
         >>> env["related_queries"]["rising"][0]["query"]
         'bitcoin etf price'
     """
-    if not keyword or not keyword.strip():
-        raise InvalidParameterError("keyword must be a non-empty string.")
+    keyword = _validate_keyword(keyword)
+    timeframe = _validate_timeframe(timeframe)
     _validate_retry_params(max_retries, retry_wait)
     use_disk_cache = _validate_explore_cache(cache, cache_ttl)
     cookie_path = _validate_explore_cookies(cookies)
     gprop = _validate_gprop(gprop)
     engine = _validate_engine(engine)
-    geo = validate_geo(geo) if geo else geo
+    geo = validate_explore_geo(geo)
 
     cache_key = _explore_cache_key(
-        keyword.strip(), geo, timeframe, category, include_related, include_geo, gprop
+        keyword, geo, timeframe, category, include_related, include_geo, gprop
     )
     if use_disk_cache:
         ttl = cache_ttl if cache_ttl is not None else _default_cache_ttl(timeframe)
         hit = _explore_cache_lookup(
-            keyword.strip(),
+            keyword,
             geo,
             timeframe,
             category,
@@ -817,14 +902,15 @@ def download_google_trends_explore(
         )
         if hit is not None:
             return _build_explore_envelope(
-                keyword.strip(), geo, timeframe, hit["fetched_at"], hit["data"], gprop
+                keyword, geo, timeframe, hit["fetched_at"], hit["data"], gprop
             )
 
     data = _run_engine(
         engine,
         _fetch_explore,
         _fetch_explore_http,
-        keyword=keyword.strip(),
+        direct_only=_direct_only([keyword]),
+        keyword=keyword,
         geo=geo,
         timeframe=timeframe,
         category=category,
@@ -837,7 +923,7 @@ def download_google_trends_explore(
         cookie_path=cookie_path,
     )
     fetched_at = datetime.now(timezone.utc).isoformat()
-    envelope = _build_explore_envelope(keyword.strip(), geo, timeframe, fetched_at, data, gprop)
+    envelope = _build_explore_envelope(keyword, geo, timeframe, fetched_at, data, gprop)
     if use_disk_cache:
         _explore_cache_set_safely(
             cache_key, {"fetched_at": fetched_at, "data": data}, db_path=db_path
@@ -850,8 +936,8 @@ def download_google_trends_explore(
 
 def download_google_trends_comparison(
     keywords: Sequence[str],
-    geo: str = "US",
-    timeframe: str = "today 12-m",
+    geo: Union[str, Sequence[str]] = "US",
+    timeframe: Union[str, Sequence[str]] = "today 12-m",
     category: int = 0,
     headless: bool = True,
     output_format: TimeseriesFormat = "dict",
@@ -863,8 +949,8 @@ def download_google_trends_comparison(
     archive: bool = False,
     db_path: Optional[str] = None,
     gprop: str = "",
-    cookies: Union[bool, str] = False,
-    engine: str = "browser",
+    cookies: Union[bool, str] = "disk",
+    engine: str = "auto",
 ) -> Union[Dict[str, Any], str, "pd.DataFrame"]:
     """Compare 2-5 keywords on Google's shared relative-interest scale.
 
@@ -881,11 +967,14 @@ def download_google_trends_comparison(
         keywords: 2-5 distinct search terms or selected Google topic IDs,
             e.g. ``["bitcoin", "ethereum"]``. Use ``get_keyword_suggestions``
             to choose topics explicitly; output keys retain the supplied IDs.
-            Terms containing a comma cannot be compared (Google's URL format
-            uses the comma as the separator).
-        geo: Country / sub-region code (e.g. ``"US"``, ``"GB"``, ``"US-CA"``).
-        timeframe: Google Trends date range string (default ``"today 12-m"``).
-            See :func:`download_google_trends_interest_over_time`.
+            Give one term to compare it with itself across regions or time
+            ranges. Google compares at most 5 lines.
+        geo: Country / sub-region code (e.g. ``"US"``, ``"GB"``, ``"US-CA"``),
+            or a list with one per line: ``(["coffee"], geo=["US", "GB"])``
+            (new in 2.0.0). Google does not compare worldwide with a region.
+        timeframe: Time range (default ``"today 12-m"``), see
+            :func:`download_google_trends_interest_over_time`; or a list of
+            equally long date ranges, one per line (new in 2.0.0).
         category: Google Trends category id (0 = all categories).
         headless: Run Chrome headless (default True).
         output_format: ``"dict"`` (default) and ``"json"`` return the full
@@ -894,14 +983,11 @@ def download_google_trends_comparison(
             column per keyword (``date, <kw1>, ..., <kwN>, is_partial``).
         include_geo: Include the combined interest-by-region breakdown
             (default True). Pass False to skip the extra scroll/fetch.
-        max_retries: Chart-load attempts (page reloads) past Google's
-            soft-throttle before raising ``RateLimitError``. Default 10.
-        retry_wait: Seconds to watch the chart per attempt. Default 8.0.
-            A 40-90s browser-work budget is checked between phases;
-            setup/download and cleanup add time. This is not a whole-call
-            deadline.
+        max_retries, retry_wait: Their product, 80 seconds by default, is
+            how long to wait out a refusal; see
+            :func:`download_google_trends_interest_over_time`.
         cache: ``False`` (default) or ``"disk"`` — serve an identical recent
-            comparison from the local archive DB with NO browser launch (new
+            comparison from the local archive DB without asking Google (new
             in 1.4.0). Keyword order is part of the cache key (the output
             shape follows it). ``True`` is rejected (no in-memory mode).
         cache_ttl: Max age in seconds a cached result may be served (default:
@@ -915,39 +1001,37 @@ def download_google_trends_comparison(
         gprop: Google property to compare on (new in 1.5.0): ``""``/``"web"``
             (default), ``"images"``, ``"news"``, ``"youtube"``, ``"froogle"``
             (Google Shopping).
-        cookies: ``False`` (default) or ``"disk"`` (new in 1.6.0) — reuse
-            Google's session cookies across calls, so each browser session
-            looks like a returning visitor instead of a new one. Measured
-            2026-08-19: after a burst, Google refuses *new* visitors with its
-            hard 429 page while a session carrying an established jar is still
-            served. Stored as a small JSON file beside the archive DB (or at
-            ``TRENDSPYG_COOKIES``); a jar Google refuses is forgotten
-            automatically; ``clear_explore_cookies()`` deletes it. Opt-in
-            because it keeps a Google cookie on disk.
-        engine: ``"browser"`` (default), ``"auto"`` (direct requests first,
-            Chrome if they fail) or ``"http"`` (never starts Chrome); new in
-            1.9.0, see :func:`download_google_trends_interest_over_time`.
+        cookies: ``"disk"`` (default since 2.0.0) keeps Google's anonymous
+            visitor cookie in a small JSON file beside the archive DB (or at
+            ``TRENDSPYG_COOKIES``) and presents it in later runs. On a busy
+            address Google answers only cookies older than about 75 seconds,
+            so without it every new process may wait that long. ``False``
+            writes nothing; ``clear_explore_cookies()`` deletes the file.
+        engine: ``"auto"`` (default), ``"http"`` (never starts Chrome) or
+            ``"browser"``; see :func:`download_google_trends_interest_over_time`.
 
     Returns:
         For ``"dict"``: ``{schema_version, source, keywords, geo, timeframe,
         gprop, fetched_at, count, averages: {kw: int}, interest_over_time:
         [{date, values: {kw: int}, is_partial}], interest_by_region:
         [{geo_code, geo_name, values: {kw: int}, top_keyword}]}``.
-        Every value is JSON-safe.
+        Every value is JSON-safe. A term given more than once is named by
+        what differs, e.g. ``"coffee (US)"``; ``geo`` and ``timeframe`` then
+        list the values, comma-separated. When time ranges are compared each
+        point adds ``dates`` and ``periods`` per line; when regions are,
+        ``interest_by_region`` is empty (Google draws no combined map).
 
     Raises:
-        InvalidParameterError: If ``keywords`` is not 2-5 distinct comma-free
-            non-empty strings, ``geo``/``output_format`` is invalid,
-            ``max_retries`` < 1, or ``retry_wait`` <= 0.
-        RateLimitError: If Google persistently throttles the Explore data.
+        InvalidParameterError: If Google would refuse the comparison: not 2-5
+            distinct lines, an unknown region or time range, unequal ranges.
+            Also for an invalid ``output_format`` or retry setting.
+        RateLimitError: If Google still refuses after the wait.
         BrowserError: If Chrome cannot start, or the Explore DOM changed.
         DownloadError: If the data cannot be retrieved after the chart renders.
 
     Performance:
-        Same profile as the other Explore functions (~10-90s, drives a real
-        browser, rate-limit sensitive — not for polling). One comparison call
-        replaces N single-keyword calls *and* returns directly comparable
-        numbers, so it is both faster and more correct for comparisons.
+        As the other Explore functions. One comparison is one question however
+        many lines it has, and only a comparison returns comparable numbers.
 
     Examples:
         >>> env = download_google_trends_comparison(["bitcoin", "ethereum"])
@@ -958,10 +1042,10 @@ def download_google_trends_comparison(
         >>> env["interest_by_region"][0]["top_keyword"]
         'bitcoin'
     """
-    cleaned = _validate_comparison_keywords(keywords)
+    terms, geos, times, labels = _comparison_columns(keywords, geo, timeframe)
     _validate_retry_params(max_retries, retry_wait)
     if output_format not in _TIMESERIES_FORMATS:
-        # Fail fast — before the ~30s browser run, not after it.
+        # Fail fast — before any request, not after it.
         raise InvalidParameterError(
             f"Invalid output_format: '{output_format}'. "
             "Must be one of: 'dict', 'dataframe', 'json', 'csv'"
@@ -970,25 +1054,31 @@ def download_google_trends_comparison(
     cookie_path = _validate_explore_cookies(cookies)
     gprop = _validate_gprop(gprop)
     engine = _validate_engine(engine)
-    geo = validate_geo(geo) if geo else geo
 
-    cache_key = _comparison_cache_key(cleaned, geo, timeframe, category, include_geo, gprop)
+    geo, timeframe = ",".join(dict.fromkeys(geos)), ",".join(dict.fromkeys(times))
+    cache_key = _comparison_cache_key(labels, geo, timeframe, category, include_geo, gprop)
     if use_disk_cache:
         ttl = cache_ttl if cache_ttl is not None else _default_cache_ttl(timeframe)
         hit = _explore_cache_get_safely(cache_key, ttl, db_path=db_path)
         if hit is not None:
             return _format_comparison(
                 _build_comparison_envelope(
-                    cleaned, geo, timeframe, hit["fetched_at"], hit["data"], gprop
+                    labels, geo, timeframe, hit["fetched_at"], hit["data"], gprop
                 ),
                 output_format,
             )
 
+    direct_only, direct_extra = _direct_only(terms), {}
+    if len(set(geos)) > 1 or len(set(times)) > 1:
+        direct_only = "A comparison across regions or time ranges"
+        direct_extra = {"geo": geos, "timeframe": times, "labels": labels}
     data = _run_engine(
         engine,
         _fetch_comparison,
         _fetch_comparison_http,
-        keywords=cleaned,
+        direct_only=direct_only,
+        direct_extra=direct_extra,
+        keywords=terms,
         geo=geo,
         timeframe=timeframe,
         category=category,
@@ -1000,7 +1090,7 @@ def download_google_trends_comparison(
         cookie_path=cookie_path,
     )
     fetched_at = datetime.now(timezone.utc).isoformat()
-    envelope = _build_comparison_envelope(cleaned, geo, timeframe, fetched_at, data, gprop)
+    envelope = _build_comparison_envelope(labels, geo, timeframe, fetched_at, data, gprop)
     if use_disk_cache:
         _explore_cache_set_safely(
             cache_key, {"fetched_at": fetched_at, "data": data}, db_path=db_path

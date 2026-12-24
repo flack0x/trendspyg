@@ -8,7 +8,7 @@ peak = 100), so fetching terms one at a time does NOT produce comparable
 numbers. A comparison call loads Google's own comparison view: one browser
 load, directly comparable values.
 
-Requires Chrome; rate-limit sensitive (~10-90s per call, may retry).
+Takes about a second; waits up to 80 seconds if Google refuses at first.
 """
 
 import json

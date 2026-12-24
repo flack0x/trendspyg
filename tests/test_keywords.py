@@ -39,6 +39,7 @@ def test_preserves_distinct_meanings_and_encodes_query(http):
         "https://trends.google.com/trends/api/autocomplete/caf%C3%A9%20%2F%20C%2B%2B",
         params={"hl": "fr"},
         timeout=4,
+        proxies=None,
     )
 
 

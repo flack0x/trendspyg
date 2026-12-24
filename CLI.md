@@ -24,7 +24,7 @@ trendspyg info
 # Download US trends via RSS (fast)
 trendspyg rss --geo US
 
-# Download US trends via CSV (comprehensive)
+# Download the full US list (hundreds of trends)
 trendspyg csv --geo US
 ```
 
@@ -33,17 +33,17 @@ trendspyg csv --geo US
 ### `trendspyg suggest` - Choose a Topic
 
 ```bash
-trendspyg suggest -k apple
+trendspyg suggest -k "apple company"
 trendspyg suggest -k pomme --language fr
 # After selecting the company and fruit IDs from the results:
-trendspyg explore -k /m/0k8z -k /m/014j1m --cache disk --cookies disk --quiet
+trendspyg explore -k /m/0k8z -k /m/014j1m --cache disk --quiet
 ```
 
 Lookup prints only a JSON list of `{mid, title, type}` candidates to stdout;
 errors go to stderr with a nonzero exit. No Chrome is needed for lookup.
 `[]` means no suggestions, not zero search interest. Selection is explicit;
-the order is not a popularity ranking. Comparing the selected IDs uses the
-existing browser-based Explore path and its rate limits.
+the order is not a popularity ranking. Google's lookup fails for some common
+single words (`apple`, `iphone`): add a describing word.
 
 Options: required `--keyword/-k`, `--language` (default `en-US`),
 `--timeout` (default 10 seconds per HTTP connection/read wait), and
@@ -53,7 +53,8 @@ labels, not the geography of a later analysis. New in 1.8.0.
 
 ### `trendspyg rss` - Fast RSS Download
 
-Download trends via RSS feed (typically 0.2-2s, rich media, ~10-20 trends)
+The top 10 trends with news articles and images (typically 0.2-2s). Accepts
+every region with a trending list: `trendspyg list --type regions`.
 
 **Options:**
 - `--geo TEXT` - Country/region code (default: US)
@@ -80,20 +81,22 @@ trendspyg rss --geo JP --no-images --no-articles
 trendspyg rss --geo US-CA --max-articles 3
 ```
 
-### `trendspyg csv` - Comprehensive CSV Download
+### `trendspyg csv` - The Full Trending List
 
-Download trends via CSV export (10s, filtered, ~480+ trends)
+Every current trend, with filters (1-4s, no browser; hundreds of trends for a
+large country).
 
 **Options:**
 - `--geo TEXT` - Country/region code (default: US)
 - `--hours [4|24|48|168]` - Time period (default: 24)
 - `--category TEXT` - Category filter (default: all)
-- `--output [csv|json|dataframe|parquet]` - Output format (default: csv)
-- `--active-only` - Show only active/rising trends
-- `--sort [relevance|title|volume|recency]` - Sort order (default: relevance)
-- `--output-dir PATH` - Output directory (default: ./downloads)
-- `--timeout INTEGER` - Page-load timeout in seconds (default: 10) *(new in 0.9.0)*
-- `--max-retries INTEGER` - Scrape attempts on transient failure (default: 3) *(new in 0.9.0)*
+- `--output [csv|json|dataframe|parquet|dict]` - Output format (default: csv)
+- `--active-only` - Only trends that have not ended
+- `--sort [relevance|title|volume|recency]` - Sort order (default: relevance). Applied since 2.0.0; before, it had no effect
+- `--output-dir PATH` - Folder for the file (default: ./downloads)
+- `--engine [auto|http|browser]` - `auto` uses Chrome only if the plain request fails, `http` never, `browser` always (default: auto) *(new in 2.0.0)*
+- `--timeout INTEGER` - Seconds to wait for Google (default: 10)
+- `--max-retries INTEGER` - Attempts on transient failure (default: 3)
 - `--archive` - Also record this fetch in the local trends archive *(new in 1.3.0)*
 - `--db PATH` - Archive file (default: `TRENDSPYG_DB` env var, else platform data dir) *(new in 1.3.0)*
 
@@ -115,35 +118,35 @@ trendspyg csv --geo DE --hours 48 --category health
 ### `trendspyg explore` - Keyword Analysis Over Time
 
 Analyze a keyword's interest over time, related queries, and interest by region.
-**New in 0.6.0.** Drives a real browser against Google's Explore page — it is rate-limit
-sensitive (~10–90s, may retry): roughly 8–10 fresh sessions in a short burst triggers Google's
-hard 429 block for your IP (the command exits with a rate-limit error at once; recovery takes
-tens of minutes at least). Use it for analysis, not high-frequency polling; `--cache disk`
-answers identical repeats without a browser run.
+About a second per question. Google allows about 90 a minute from one address and,
+when that address is busy, answers only cookies older than about 75 seconds. The command
+waits up to 80 seconds for that and keeps the cookie, so only the first run ever does.
+See [Limits, tested](https://github.com/flack0x/trendspyg/blob/main/docs/LIMITS.md).
 
 **Options:**
-- `-k, --keyword TEXT` - Search term to analyze (required). **Repeat -k 2-5 times to
-  *compare* terms on one shared 0-100 scale** *(new in 1.1.0)* — the output is then the
-  comparison envelope (values keyed by keyword + averages + per-region winners).
-- `--geo TEXT` - Country/region code (default: US)
-- `--timeframe TEXT` - Date range, e.g. `'today 12-m'`, `'today 5-y'`, `'now 7-d'`, `'all'` (default: today 12-m)
+- `-k, --keyword TEXT` - Search term to analyze, up to 100 characters (required). **Repeat
+  `-k`, `--geo` or `--timeframe` (up to 5 lines) to *compare* on one shared 0-100 scale**;
+  the output is then the comparison envelope (values per line, averages, per-region winners).
+- `--geo TEXT` - Region code (default: US; `""` = worldwide). All codes:
+  `trendspyg list --type explore-regions`. Repeatable *(new in 2.0.0)*
+- `--timeframe TEXT` - `now 1-H`, `now 4-H`, `now 1-d`, `now 7-d`, `today 1-m`, `today 3-m`,
+  `today 12-m` (default), `today 5-y`, `all`, or `YYYY-MM-DD YYYY-MM-DD`. Repeatable, for
+  equally long date ranges *(new in 2.0.0)*
 - `--category INTEGER` - Google Trends category id, 0 = all (default: 0)
 - `--output [dict|json|csv|dataframe]` - Output format (default: json). In comparison
   mode, `csv`/`dataframe` render one column per keyword.
 - `--full` - Output the full Explore envelope (interest + related queries + regions) as JSON.
   Ignored in comparison mode (the comparison envelope is already full).
-- `--visible` - Run the browser in visible (non-headless) mode
+- `--engine [auto|http|browser]` - `auto` uses Chrome only if direct requests fail, `http` never, `browser` always (default: auto) *(new in 2.0.0)*
+- `--visible` - Show the Chrome window, if Chrome is used
 - `-q, --quiet` - Suppress banners; print only the data (pipe-safe)
-- `--max-retries INTEGER` - Chart-load attempts past Google's soft-throttle (default: 10) *(new in 0.9.0)*
-- `--retry-wait FLOAT` - Seconds to watch the chart per attempt (default: 8.0).
-  Navigation and widget requests have separate timeouts, with a shared 40–90s
-  browser-work budget checked between phases. Driver setup/download and cleanup
-  add time; this is not a whole-call deadline.
+- `--max-retries INTEGER`, `--retry-wait FLOAT` - Their product is how long to wait while
+  Google refuses (default: 10 x 8 s = 80 s)
 - `--archive` - Also record this fetch in the local trends archive (query with `trendspyg history`) *(new in 1.4.0)*
-- `--cache [disk|off]` - `disk` serves an identical recent request from the local archive DB with **no browser launch** — fresh for 1h on `now *` timeframes, 24h otherwise (default: off) *(new in 1.4.0)*
+- `--cache [disk|off]` - `disk` serves an identical recent request from the local archive DB without asking Google — fresh for 1h on `now *` timeframes, 24h otherwise (default: off) *(new in 1.4.0)*
 - `--cache-ttl FLOAT` - Max age in seconds a cached result may be served (overrides the 1h/24h default) *(new in 1.4.0)*
 - `--db TEXT` - Archive/disk-cache file (default: `TRENDSPYG_DB` env var, else the platform data dir) *(new in 1.4.0)*
-- `--cookies [disk|off]` - `disk` reuses Google's session cookies across runs (a small file beside the archive DB, or `TRENDSPYG_COOKIES`) so each browser session is a returning visitor — Google refuses *new* visitors first when an IP has been busy. Opt-in: keeps a Google cookie on disk (default: off) *(new in 1.6.0)*
+- `--cookies [disk|off]` - `disk` keeps Google's anonymous visitor cookie between runs (a small file beside the archive DB, or `TRENDSPYG_COOKIES`), so that only the first run may have to wait; `off` writes nothing (default: disk since 2.0.0)
 - `--gprop [web|images|news|youtube|froogle]` - Google property to analyze; `froogle` = Google Shopping (default: web) *(new in 1.5.0)*
 
 **Examples:**
@@ -164,16 +167,20 @@ trendspyg explore -k bitcoin --full --quiet | jq '.related_queries.rising[0]'
 trendspyg explore -k bitcoin -k ethereum --quiet | jq .averages
 trendspyg explore -k bitcoin -k ethereum -k solana --output csv --quiet
 
-# Cache + archive (new in 1.4.0): the second run answers from disk, no browser
+# One keyword in several regions, or in two years (new in 2.0.0)
+trendspyg explore -k coffee --geo US --geo GB --quiet | jq .averages
+trendspyg explore -k coffee --timeframe "2024-01-01 2024-12-31" --timeframe "2025-01-01 2025-12-31"
+
+# Cache + archive (new in 1.4.0): the second run answers from disk
 trendspyg explore -k bitcoin --cache disk --archive
-trendspyg explore -k bitcoin --cookies disk           # returning-visitor session (1.6.0)
+trendspyg explore -k bitcoin --cookies off            # write no cookie file
 ```
 
 ### `trendspyg watch` - Real-Time Monitoring
 
 Poll the RSS feed and stream each change between snapshots as NDJSON (one JSON
-object per line). **New in 0.7.0.** Built on the fast RSS path, so it is safe for
-continuous polling (unlike `csv`/`explore`). stdout carries only NDJSON.
+object per line). **New in 0.7.0.** A failed poll is reported on stderr and the
+watch goes on; it ends after five in a row. stdout carries only NDJSON.
 
 **Options:**
 - `--geo TEXT` - Country/region code (default: US)
@@ -251,10 +258,11 @@ trendspyg history --prune-before 2026-01-01
 
 ### `trendspyg list` - List Available Options
 
-Show available countries, states, categories, or time periods.
+Show available regions, categories, or time periods.
 
 **Options:**
-- `--type [countries|states|categories|hours]` - Type of list (required)
+- `--type [countries|states|regions|explore-regions|categories|hours]` - Type of list (required).
+  `regions` have a trending list; `explore-regions` can be analyzed with `explore`
 
 **Examples:**
 ```bash
@@ -352,9 +360,9 @@ trendspyg csv --geo US --active-only
 
 ## Supported Options
 
-- **125 countries** - See `trendspyg list --type countries`
-- **51 US states** - See `trendspyg list --type states`
-- **20 categories** - See `trendspyg list --type categories`
+- **1,138 regions with a trending list** (125 countries, 1,013 sub-regions) - See `trendspyg list --type regions`
+- **3,681 regions for keyword analysis** - See `trendspyg list --type explore-regions`
+- **19 categories** and `all` - See `trendspyg list --type categories`
 - **4 time periods** - See `trendspyg list --type hours`
 
 ## Troubleshooting
@@ -369,8 +377,9 @@ pip install trendspyg[cli]
 pip install trendspyg[analysis]
 ```
 
-**CSV download requires Chrome browser**
-- Install from: https://www.google.com/chrome/
+**"Failed to start Chrome browser"**
+- Chrome is used only when a plain request to Google fails, or with `--engine browser`.
+  Try `--engine http` to see why the plain request failed.
 
 ## See Also
 

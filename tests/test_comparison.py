@@ -289,10 +289,8 @@ class TestValidateComparisonKeywords:
         with pytest.raises(InvalidParameterError):
             _validate_comparison_keywords(["bitcoin", 42])
 
-    def test_comma_keyword_rejected(self):
-        with pytest.raises(InvalidParameterError) as exc_info:
-            _validate_comparison_keywords(["bitcoin", "one,two"])
-        assert "comma" in str(exc_info.value)
+    def test_comma_keyword_accepted(self):
+        assert _validate_comparison_keywords(["bitcoin", "one,two"]) == ["bitcoin", "one,two"]
 
     def test_case_insensitive_duplicate_rejected(self):
         with pytest.raises(InvalidParameterError) as exc_info:
@@ -600,7 +598,7 @@ class TestComparisonGprop:
 
         assert mock_fetch.call_args[1]["gprop"] == "youtube"
         assert env["gprop"] == "youtube"
-        assert env["schema_version"] == COMPARISON_SCHEMA_VERSION == "1.1"
+        assert env["schema_version"] == COMPARISON_SCHEMA_VERSION == "1.2"
 
     def test_invalid_gprop_rejected_before_browser(self):
         with patch("trendspyg.explore._fetch_comparison") as mock_fetch:

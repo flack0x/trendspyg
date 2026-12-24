@@ -50,7 +50,7 @@ jobs:
         pip install -e .[dev,analysis,async,cli] "mcp>=1.27,<2"
         python -c "import importlib.metadata as m; v=m.version('mcp'); assert v.startswith('1.'), v; print('mcp', v)"
     - name: MCP tests under SDK v1
-      run: pytest tests/test_mcp_server.py -v -o addopts=""
+      run: pytest tests/test_mcp_server.py tests/test_fixed_in_2_0.py -v -o addopts=""
 
   test:
     runs-on: ${{ matrix.os }}
@@ -58,7 +58,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13']
+        python-version: ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
 
     steps:
     - uses: actions/checkout@v7

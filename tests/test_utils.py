@@ -25,8 +25,8 @@ class TestVersion:
         """Test version can be imported"""
         from trendspyg.version import VERSION, __version__
 
-        assert __version__ == "1.9.0"
-        assert VERSION == "1.9.0"
+        assert __version__ == "2.0.0"
+        assert VERSION == "2.0.0"
 
     def test_version_format(self):
         """Test version has correct format"""

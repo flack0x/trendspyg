@@ -4,8 +4,6 @@ CSV Download with Filtering Example
 
 This example shows how to download comprehensive trend data
 with time period and category filtering.
-
-Note: Requires Chrome browser installed.
 """
 
 from trendspyg import download_google_trends_csv
@@ -19,7 +17,8 @@ def main():
         geo="US-CA",  # California
         hours=168,  # 7 days (24 * 7)
         category="sports",  # Sports category only
-        active_only=True,  # Only rising trends
+        active_only=True,  # Only trends that have not ended
+        sort_by="volume",  # Highest search volume first
         output_format="dataframe",
     )
 

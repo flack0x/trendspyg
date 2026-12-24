@@ -9,6 +9,7 @@ runs only where pytrends is installed -- it is not a dependency).
 import copy
 import inspect
 import json
+import os
 import subprocess
 import sys
 from unittest.mock import MagicMock, patch
@@ -25,6 +26,8 @@ from trendspyg import (
     InvalidParameterError,
     RateLimitError,
     TrendspygException,
+    _net,
+    _trending,
     clear_rss_cache,
 )
 from trendspyg.compat import CompatWarning, ResponseError, TooManyRequestsError, TrendReq
@@ -237,13 +240,15 @@ class TestConstruction:
         with pytest.raises(InvalidParameterError, match="one region code"):
             TrendReq(geo=["US", "GB"])
 
-    @pytest.mark.parametrize(
-        "kwargs",
-        [{"proxies": ["https://34.203.233.13:80"]}, {"requests_args": {"proxies": {"https": "x"}}}],
-    )
-    def test_proxies_refused_not_ignored(self, kwargs):
-        with pytest.raises(InvalidParameterError, match="would NOT go through your proxies"):
-            TrendReq(**kwargs)
+    @pytest.mark.parametrize("proxies", ["host:80", [5], {"http": None}, 7])
+    def test_malformed_proxies_are_refused(self, proxies):
+        with pytest.raises(InvalidParameterError, match="proxy URLs"):
+            TrendReq(proxies=proxies)
+
+    def test_proxies_never_start_chrome(self):
+        with pytest.raises(InvalidParameterError, match="this machine's own address"):
+            TrendReq(proxies=["http://127.0.0.1:9"], engine="browser")
+        assert TrendReq(proxies=["http://127.0.0.1:9"])._engine == "http"
 
     def test_bad_cache_and_cookie_values_rejected(self):
         with pytest.raises(InvalidParameterError):
@@ -270,9 +275,21 @@ class TestBuildPayload:
         with pytest.raises(ValueError, match="gprop must be empty"):
             TrendReq().build_payload(["coffee"], gprop="maps")
 
-    def test_multirange_timeframe_not_supported(self):
-        with pytest.raises(NotImplementedError, match="multirange"):
-            TrendReq().build_payload(["a", "b"], timeframe=["2024-01-01 2024-02-01"] * 2)
+    def test_multirange_timeframes(self):
+        t, times = TrendReq(), ["2024-01-01 2024-12-31", "2025-01-01 2025-12-31"]
+        t.build_payload(["a", "a"], timeframe=times)
+        with pytest.raises(InvalidParameterError, match="multirange_interest_over_time"):
+            t.interest_over_time()
+        t.build_payload(["a", "b"], timeframe=times[:1] * 2)  # one range, given twice
+        assert t._timeframe == times[0] and t._ranges == []
+        for bad in (times[:1] + ["banana"], times + times, [], [None, 5]):
+            with pytest.raises(InvalidParameterError):
+                t.build_payload(["a", "b"], timeframe=bad)
+
+    def test_a_keyword_may_hold_a_comma(self):
+        t = TrendReq()
+        t.build_payload(["paris, france"])
+        assert t._keywords == ["paris, france"]
 
     @pytest.mark.parametrize("timeframe", ["", "   ", 5])
     def test_bad_timeframe(self, timeframe):
@@ -292,7 +309,6 @@ class TestBuildPayload:
             ["   "],
             [7],
             ["a", "b", "c", "d", "e", "f"],
-            ["latte, mocha"],
             ["tea", "TEA"],
         ],
     )
@@ -337,7 +353,9 @@ class TestBuildPayload:
             "youtube",
         )
         assert kwargs["want_related"] is True and kwargs["want_geo"] is True
-        assert kwargs["headless"] is True and kwargs["cookie_path"] is None
+        assert (
+            kwargs["headless"] is True and kwargs["cookie_path"] == os.environ["TRENDSPYG_COOKIES"]
+        )
 
     def test_rebuild_forgets_the_old_payload(self, engine):
         t = TrendReq()
@@ -569,7 +587,7 @@ class TestRelated:
     def test_related_topics_warns_and_returns_none_tables(self, engine):
         t = TrendReq()
         t.build_payload(["coffee", "tea"])
-        with pytest.warns(CompatWarning, match="related-topics widget"):
+        with pytest.warns(CompatWarning, match="empty list for automated visitors"):
             result = t.related_topics()
         assert result == {
             "coffee": {"rising": None, "top": None},
@@ -782,21 +800,39 @@ class TestTrendingNow:
         assert isinstance(series, pd.Series) and series.name == "query"
         assert series.tolist() == ["bitcoin", "ethereum"]
 
-    def test_realtime_columns_and_count(self, rss):
-        df = TrendReq().realtime_trending_searches(pn="US", count=1)
-        assert list(df.columns) == ["title", "entityNames"]
-        assert df.to_dict("records") == [{"title": "bitcoin", "entityNames": ["bitcoin"]}]
+    def _full_list(self, trends):
+        envelope = {"trends": trends}
+        return patch("trendspyg.downloader.download_google_trends_csv", return_value=envelope)
 
-    @pytest.mark.parametrize("kwargs", [{"cat": "e"}, {"count": 0}, {"count": True}])
-    def test_realtime_bad_arguments(self, rss, kwargs):
-        with pytest.raises(InvalidParameterError):
-            TrendReq().realtime_trending_searches(**kwargs)
+    @pytest.mark.parametrize(
+        "cat, category", [("all", "all"), ("e", "entertainment"), ("h", "all"), ("pets", "pets")]
+    )
+    def test_realtime_columns_count_and_category(self, cat, category):
+        trends = [
+            {"keyword": "bitcoin", "related_queries": ["bitcoin", "btc price"]},
+            {"keyword": "tea", "related_queries": []},
+        ]
+        with self._full_list(trends) as fetch:
+            df = TrendReq().realtime_trending_searches(pn="united_states", cat=cat, count=1)
+        assert fetch.call_args.kwargs["category"] == category
+        assert (fetch.call_args.kwargs["geo"], fetch.call_args.kwargs["engine"]) == ("US", "auto")
+        assert list(df.columns) == ["title", "entityNames"]
+        assert df.to_dict("records") == [
+            {"title": "bitcoin", "entityNames": ["bitcoin", "btc price"]}
+        ]
+
+    @pytest.mark.parametrize("kwargs", [{"cat": "zz"}, {"cat": 5}, {"count": 0}, {"count": True}])
+    def test_realtime_bad_arguments(self, kwargs):
+        with self._full_list([]) as fetch:
+            with pytest.raises(InvalidParameterError):
+                TrendReq().realtime_trending_searches(**kwargs)
+        fetch.assert_not_called()
 
     def test_empty_feed(self):
         with patch("trendspyg.rss_downloader.download_google_trends_rss", return_value=[]):
-            t = TrendReq()
-            assert t.trending_searches().empty
-            assert t.realtime_trending_searches().empty
+            assert TrendReq().trending_searches().empty
+        with self._full_list([]):
+            assert TrendReq().realtime_trending_searches().empty
 
     def test_rss_rate_limit(self):
         with patch(
@@ -821,9 +857,13 @@ class TestNotProvided:
         with pytest.raises(NotImplementedError, match="404"):
             TrendReq().top_charts(2023, hl="en-US", tz=300, geo="GLOBAL")
 
-    def test_multirange(self):
-        with pytest.raises(NotImplementedError, match="multirange"):
-            TrendReq().multirange_interest_over_time()
+    def test_multirange_needs_ranges(self):
+        t = TrendReq()
+        for payload in ([], ["coffee"]):
+            if payload:
+                t.build_payload(payload)
+            with pytest.raises(InvalidParameterError):
+                t.multirange_interest_over_time()
 
     def test_historical_interest(self):
         with pytest.raises(NotImplementedError, match="removed from pytrends"):
@@ -866,7 +906,7 @@ class TestSurface:
             (
                 "__init__",
                 "(self, hl='en-US', tz=360, geo='', timeout=(2, 5), proxies='', retries=0, "
-                "backoff_factor=0, requests_args=None, *, cache=False, cookies=False, "
+                "backoff_factor=0, requests_args=None, *, cache=False, cookies='disk', "
                 "headless=True, engine='auto')",
             ),
             ("build_payload", "(self, kw_list, cat=0, timeframe='today 5-y', geo='', gprop='')"),
@@ -1092,3 +1132,110 @@ class TestPytrendsEquivalence:
         theirs_related = py.related_queries()
         pd.testing.assert_frame_equal(mine["coffee"]["rising"], theirs_related["coffee"]["rising"])
         assert mine["tea"]["rising"] is None and theirs_related["tea"]["rising"] is None
+
+
+# --- proxies ----------------------------------------------------------------------- #
+
+
+class TestProxies:
+    """Against real local sockets: what arrives at the proxy is what left this machine."""
+
+    @pytest.fixture
+    def proxy(self):
+        import socket
+        import threading
+
+        servers = []
+
+        def start():
+            server = socket.create_server(("127.0.0.1", 0))
+            seen = []
+
+            def serve():
+                while True:
+                    try:
+                        connection, _ = server.accept()
+                    except OSError:
+                        return
+                    with connection:
+                        seen.append(connection.recv(4096).split(b"\r\n")[0].decode())
+                        connection.sendall(b"HTTP/1.1 502 No\r\nContent-Length: 0\r\n\r\n")
+
+            threading.Thread(target=serve, daemon=True).start()
+            servers.append(server)
+            return f"http://127.0.0.1:{server.getsockname()[1]}", seen
+
+        yield start
+        for server in servers:
+            server.close()
+
+    def test_every_request_goes_through_each_proxy_and_chrome_never_starts(
+        self, proxy, monkeypatch
+    ):
+        from trendspyg.explore import _http
+
+        monkeypatch.setattr(_http, "_sessions", {})
+        monkeypatch.setattr("trendspyg.downloader.fetch_trending", _trending.fetch_trending)
+        monkeypatch.setattr("trendspyg.downloader.time.sleep", lambda _: None)
+        chrome = MagicMock(side_effect=AssertionError("Chrome must not start"))
+        monkeypatch.setattr("selenium.webdriver.Chrome", chrome)
+        (one, seen_one), (two, seen_two) = proxy(), proxy()
+        t = TrendReq(proxies=[one, two])
+        t.build_payload(["coffee"])
+        for call in (
+            t.interest_over_time,
+            t.trending_searches,
+            t.realtime_trending_searches,
+            t.categories,
+            lambda: t.suggestions("proxied"),
+        ):
+            seen_one.clear(), seen_two.clear()
+            clear_rss_cache()
+            with pytest.raises(ResponseError):
+                call()
+            assert {line.rsplit("/", 1)[0] for line in seen_one} == {
+                "CONNECT trends.google.com:443 HTTP"
+            }
+            assert set(seen_two) == set(seen_one)
+        assert _http._sessions == {}  # neither proxy let the home page through
+        chrome.assert_not_called()
+
+    def test_the_proxy_that_works_is_kept(self):
+        t = TrendReq(proxies=["http://a:1", "http://b:2"])
+        used = []
+
+        def fetch():
+            used.append(_net.proxies()["https"])
+            if used[-1] == "http://a:1":
+                raise RateLimitError("429")
+            return 1
+
+        assert t._ask(fetch) == t._ask(fetch) == 1
+        assert used == ["http://a:1", "http://b:2", "http://b:2"]
+        assert _net.proxies() is None
+
+    def test_requests_args_form(self):
+        t = TrendReq(requests_args={"proxies": {"https": "http://a:1"}})
+        assert t._proxies == ["http://a:1"]
+
+
+# --- time ranges side by side --------------------------------------------------------- #
+
+
+def test_multirange_table_matches_pytrends(monkeypatch):
+    """The same table pytrends 4.9.2 builds from this answer (compared 2026-12-24)."""
+    from tests.test_explore_limits import Google
+    from trendspyg.explore import _http
+
+    monkeypatch.setitem(_http._sessions, os.environ["TRENDSPYG_COOKIES"], Google())
+    t = TrendReq()
+    years = [f"{year}-01-01 {year}-12-31" for year in (2024, 2025)]
+    t.build_payload(["coffee", "coffee"], timeframe=years, geo="US")
+    assert t.multirange_interest_over_time().to_dict("list") == {
+        "[0] coffee date": ["Average", "Dec 31, 2023"],
+        "[0] coffee value": [69, 74],
+        "[1] coffee date": ["Average", "Dec 29"],
+        "[1] coffee value": [80, 79],
+    }
+    assert t.interest_by_region().empty
+    assert t.related_queries() == {"coffee": {"top": None, "rising": None}}

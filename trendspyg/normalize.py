@@ -215,8 +215,11 @@ def normalize_csv(
     normalized: List[Dict[str, Any]] = []
     for rank, row in enumerate(rows, start=1):
         volume_text = _clean_str(row.get("Search volume")) or ""
-        breakdown = _clean_str(row.get("Trend breakdown")) or ""
-        related_queries = [q.strip() for q in breakdown.split(",") if q.strip()]
+        # The page gives a real list; Google's CSV file joins it with commas.
+        breakdown = row.get("Trend breakdown")
+        if not isinstance(breakdown, list):
+            breakdown = (_clean_str(breakdown) or "").split(",")
+        related_queries = [q.strip() for q in breakdown if q.strip()]
 
         normalized.append(
             _normalized_trend(

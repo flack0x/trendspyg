@@ -1,6 +1,6 @@
 # trendspyg API Reference
 
-API documentation for trendspyg 1.9.0.
+API documentation for trendspyg 2.0.0.
 
 > Everything documented here is covered by the project's
 > [API stability policy](STABILITY.md) — semantic versioning with a written
@@ -42,7 +42,7 @@ API documentation for trendspyg 1.9.0.
 
 ### download_google_trends_rss
 
-Fast RSS feed download with rich media content.
+The top 10 trends of a region, with news articles and images.
 
 ```python
 def download_google_trends_rss(
@@ -64,7 +64,7 @@ def download_google_trends_rss(
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `geo` | `str` | `'US'` | Country code (e.g., 'US', 'GB') or US state (e.g., 'US-CA') |
+| `geo` | `str` | `'US'` | Any of the 1,138 regions with a trending list: `'US'`, `'US-CA'`, `'GB-ENG'` |
 | `output_format` | `str` | `'dict'` | Output format: 'dict', 'dataframe', 'json', 'csv' |
 | `include_images` | `bool` | `True` | Include image URLs and sources |
 | `include_articles` | `bool` | `True` | Include news articles data |
@@ -205,7 +205,8 @@ def download_google_trends_rss_batch(
     archive: bool = False,
     db_path: Optional[str] = None,
     *,
-    cache: Union[bool, str] = True
+    cache: Union[bool, str] = True,
+    on_error: str = 'raise'   # new in 2.0.0: 'raise' or 'skip'
 ) -> Dict[str, Union[List[Dict], Dict]]
 ```
 
@@ -216,9 +217,17 @@ def download_google_trends_rss_batch(
 | `geos` | `List[str]` | required | List of geo codes to fetch |
 | `show_progress` | `bool` | `True` | Show tqdm progress bar |
 | `delay` | `float` | `0.0` | Delay between requests (seconds) |
+| `on_error` | `str` | `'raise'` | What to do when some regions fail (see below) *(new in 2.0.0)* |
 | `normalize` | `bool` | `False` | Each geo maps to a `NormalizedEnvelope` instead of a trend list |
 
 **Caching/archive:** `cache=True` uses memory; `False` fetches fresh; `"disk"` persists across processes. `archive=True` records fresh observations in `db_path` (or `TRENDSPYG_DB`). Cached reads retain their original timestamps and do not add history.
+
+**When a region fails** *(2.0.0)*, the others are still fetched; only a refusal
+(`RateLimitError`) stops the batch. With `on_error="raise"` the exception is
+raised at the end and carries `.results` (what was fetched) and `.errors`
+(`{geo: exception}`). With `"skip"` the results are returned with a
+`RuntimeWarning` naming the missing regions. All codes are checked before the
+first request.
 
 **Returns:** `Dict[str, List[Dict]]` - Dictionary mapping geo codes to trends (or geo to `NormalizedEnvelope` when `normalize=True`)
 
@@ -256,7 +265,8 @@ async def download_google_trends_rss_batch_async(
     archive: bool = False,
     db_path: Optional[str] = None,
     *,
-    cache: Union[bool, str] = True
+    cache: Union[bool, str] = True,
+    on_error: str = 'raise'   # new in 2.0.0: 'raise' or 'skip'
 ) -> Dict[str, Union[List[Dict], Dict]]
 ```
 
@@ -266,7 +276,8 @@ async def download_google_trends_rss_batch_async(
 |-----------|------|---------|-------------|
 | `geos` | `List[str]` | required | List of geo codes to fetch |
 | `show_progress` | `bool` | `True` | Show tqdm progress bar |
-| `max_concurrent` | `int` | `10` | Maximum concurrent requests |
+| `max_concurrent` | `int` | `10` | Maximum concurrent requests (at least 1) |
+| `on_error` | `str` | `'raise'` | As in `download_google_trends_rss_batch` *(new in 2.0.0)* |
 | `normalize` | `bool` | `False` | Each geo maps to a `NormalizedEnvelope` instead of a trend list |
 
 **Example:**
@@ -278,7 +289,7 @@ from trendspyg import download_google_trends_rss_batch_async
 async def main():
     results = await download_google_trends_rss_batch_async(
         ['US', 'GB', 'CA', 'AU', 'DE', 'FR', 'JP'],
-        max_concurrent=5  # Limit to avoid rate limits
+        max_concurrent=5
     )
     return results
 
@@ -291,7 +302,8 @@ all_trends = asyncio.run(main())
 
 ### download_google_trends_csv
 
-Full-featured CSV download with filtering (requires Chrome).
+Every current trend of a region, hundreds for a large one, with filters.
+Since 2.0.0 the list is read with one plain request (1-4 s); Chrome is a fallback.
 
 ```python
 def download_google_trends_csv(
@@ -307,21 +319,22 @@ def download_google_trends_csv(
     timeout: int = 10,
     max_retries: int = 3,
     archive: bool = False,
-    db_path: Optional[str] = None
-) -> Union[str, pd.DataFrame, List[Dict], Dict, None]
+    db_path: Optional[str] = None,
+    engine: str = 'auto'   # new in 2.0.0: 'auto', 'http' or 'browser'
+) -> Union[str, pd.DataFrame, List[Dict], Dict]
 ```
 
 **Parameters:**
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `geo` | `str` | `'US'` | Country or US state code |
-| `hours` | `int` | `24` | Time period: 4, 24, 48, or 168 (7 days) |
+| `geo` | `str` | `'US'` | Any of the 1,138 regions with a trending list |
+| `hours` | `int` | `24` | 4, 24, 48 or 168 (7 days). Google answers anything else with 24 hours, so it is refused |
 | `category` | `str` | `'all'` | Category filter (see Configuration) |
-| `active_only` | `bool` | `False` | Only show active/rising trends |
-| `sort_by` | `str` | `'relevance'` | Sort: 'relevance', 'title', 'volume', 'recency' |
-| `headless` | `bool` | `True` | Run Chrome in headless mode |
-| `download_dir` | `str` | `None` | Download directory (default: ./downloads/) |
+| `active_only` | `bool` | `False` | Only trends that have not ended |
+| `sort_by` | `str` | `'relevance'` | 'relevance' (Google's order), 'title', 'volume' or 'recency'. Applied since 2.0.0; before, it had no effect |
+| `headless` | `bool` | `True` | Run Chrome in headless mode, if it is used |
+| `download_dir` | `str` | `None` | Folder for the file (default: ./downloads/). `'dataframe'`, `'dict'` and `normalize=True` leave no file unless this is given |
 | `output_format` | `str` | `'csv'` | Output: 'csv', 'json', 'parquet', 'dataframe', 'dict' |
 | `normalize` | `bool` | `False` | Return a unified `NormalizedEnvelope` (see [Normalized Output](#normalized-output)); `output_format` is ignored |
 
@@ -332,10 +345,10 @@ def download_google_trends_csv(
 - `List[Dict]` when `output_format='dict'`
 - `Dict` (`NormalizedEnvelope`) when `normalize=True`
 
-**Requires:** Chrome browser installed. Category and active-only selections are
-verified before export; a failed selection raises `BrowserError` instead of
-returning an unfiltered dataset. `timeout` bounds each page/control/download
-wait; `max_retries` caps scrape attempts. `archive=True` records the normalized
+Missing values are `None` in `'dict'` output. pandas is needed only for
+`'dataframe'`, `'json'` and `'parquet'`. `timeout` bounds each wait and
+`max_retries` caps the attempts. With Chrome, category and active-only
+selections are verified before export. `archive=True` records the normalized
 observation with requested filters in `db_path` (or `TRENDSPYG_DB`).
 
 **Example:**
@@ -365,7 +378,7 @@ df = download_google_trends_csv(
 ```python
 from trendspyg import get_keyword_suggestions, KeywordSuggestion
 
-candidates = get_keyword_suggestions("apple", language="en-US", cache=True, timeout=10.0)
+candidates = get_keyword_suggestions("apple company", language="en-US", cache=True, timeout=10.0)
 # list[KeywordSuggestion]: {"mid": str, "title": str, "type": str}
 ```
 
@@ -375,6 +388,9 @@ intended title/type explicitly and pass its `mid` to an Explore function. Keep
 the selected labels with the result: comparison keys remain the IDs supplied.
 Suggestions are neither a popularity ranking nor the Related Topics widget;
 an empty list means no candidates were offered, not zero interest.
+
+Google's lookup fails for some common single words, on its own site too: "apple"
+returns nothing and "iphone" an HTTP 500. Add a describing word: "apple fruit".
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -389,16 +405,15 @@ failures raise `DownloadError`; malformed responses raise `ParseError`.
 Cache hits return independent copies. Lookup stores no cookies or files and
 its cache is separate from the RSS cache controls.
 
-### Browser analysis
+### Keyword analysis
 
-Keyword analysis over time — interest over time, related queries, and interest by region.
-This is the data the archived `pytrends` was most used for. **New in 0.6.0.**
+Interest over time, related queries and interest by region: the data the archived
+`pytrends` was most used for.
 
-> The three download functions below drive a real (headless) Chrome browser against Google's Explore page.
-> Google defends the Explore endpoints aggressively, so expect **~10–90s per call with
-> retries**, and a `RateLimitError` when Google persistently throttles. Use them for
-> analysis, **not** high-frequency polling — use the RSS path for fast real-time checks.
-> Requires Chrome (installed via the same setup as the CSV path).
+> About a second per question. Google allows about 90 a minute from one address and, when
+> that address is busy, answers only cookies older than about 75 seconds. The functions wait
+> up to 80 seconds for that and then raise `RateLimitError`. The cookie is kept in a small file
+> between runs, so that only the first one waits. Evidence: [Limits, tested](LIMITS.md).
 
 ### download_google_trends_interest_over_time
 
@@ -417,8 +432,8 @@ download_google_trends_interest_over_time(
     archive: bool = False,      # new in 1.4.0
     db_path: str = None,        # new in 1.4.0
     gprop: str = '',            # new in 1.5.0 — '', 'images', 'news', 'youtube', 'froogle'
-    cookies: bool | str = False, # new in 1.6.0 — 'disk' = returning-visitor cookie jar
-    engine: str = 'browser',    # new in 1.9.0 — 'browser', 'auto' or 'http'
+    cookies: bool | str = 'disk', # keeps Google's cookie between runs; False writes nothing
+    engine: str = 'auto',       # 'auto', 'http' or 'browser' ('browser' was the default in 1.9.0)
 ) -> Union[List[Dict], str, pd.DataFrame]
 ```
 
@@ -428,21 +443,21 @@ Google's 0-100 relative-interest time series for a single search term.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `keyword` | `str` | *(required)* | Search term to analyze (e.g. `"bitcoin"`). |
-| `geo` | `str` | `'US'` | Country/region code (`'US'`, `'GB'`, `'US-CA'`). |
-| `timeframe` | `str` | `'today 12-m'` | Date range. Common: `'today 12-m'` (weekly), `'today 5-y'`, `'today 3-m'`, `'now 7-d'` (hourly), `'now 1-H'`, `'all'`, or custom `'2024-01-01 2024-12-31'`. |
+| `keyword` | `str` | *(required)* | Search term, up to 100 characters (Google's limit). |
+| `geo` | `str` | `'US'` | Any of Google's 3,681 regions: `'US'`, `'GB-ENG'`, `'US-NY-501'` (New York metro); `''` is worldwide. |
+| `timeframe` | `str` | `'today 12-m'` | `'now 1-H'`, `'now 4-H'`, `'now 1-d'`, `'now 7-d'`, `'today 1-m'`, `'today 3-m'`, `'today 12-m'`, `'today 5-y'`, `'all'`; a date range from 2004 on, `'2024-01-01 2024-12-31'`; or an hourly range of up to about a week, `'YYYY-MM-DDTHH YYYY-MM-DDTHH'`. Google has no other named ranges. Checked before any request *(2.0.0)*. |
 | `category` | `int` | `0` | Google Trends category id (`0` = all). |
-| `headless` | `bool` | `True` | Run Chrome headless. |
+| `headless` | `bool` | `True` | Run Chrome headless, if it is used. |
 | `output_format` | `str` | `'dict'` | `'dict'`, `'dataframe'`, `'json'`, or `'csv'`. |
-| `max_retries` | `int` | `10` | Chart-load attempts (page reloads) past Google's soft-throttle before `RateLimitError`. Must be ≥ 1. *(new in 0.9.0)* |
-| `retry_wait` | `float` | `8.0` | Seconds to watch the chart per attempt before reloading. Must be > 0. Lower this and `max_retries` for fewer chart retries. They do not set a whole-call deadline: Explore checks a 40–90s browser-work budget between phases, and browser setup/download and cleanup add time. *(new in 0.9.0; finite browser-work budget in 1.7.0)* |
-| `cache` | `bool \| str` | `False` | `'disk'` serves an identical recent request from the local archive DB — **no browser launch, no rate-limit exposure**. `True` is rejected (the Explore path has no in-memory cache). *(new in 1.4.0)* Since 1.6.0 a cached *bigger* answer (a full explore) also serves a *smaller* question (interest over time only) for the same keyword/geo/timeframe/category/gprop, trimmed to what was asked. |
+| `max_retries` | `int` | `10` | With `retry_wait`: how long to wait while Google refuses, 10 x 8 s = 80 s by default. Must be ≥ 1. |
+| `retry_wait` | `float` | `8.0` | Seconds per retry. Must be > 0. Chrome, when used, also has a 40–90 s work budget; its start-up and clean-up add time. |
+| `cache` | `bool \| str` | `False` | `'disk'` serves an identical recent request from the local archive DB without asking Google. `True` is rejected (the Explore path has no in-memory cache). *(new in 1.4.0)* Since 1.6.0 a cached *bigger* answer (a full explore) also serves a *smaller* question (interest over time only) for the same keyword/geo/timeframe/category/gprop, trimmed to what was asked. |
 | `cache_ttl` | `float` | `None` | Max age in seconds a cached result may be served. Default: 1 hour for `'now *'` timeframes (hourly points), 24 hours otherwise. *(new in 1.4.0)* |
 | `archive` | `bool` | `False` | Also record this fetch as a full `ExploreEnvelope` snapshot (`source='explore'`) in the local archive. Fresh fetches only — cache hits are not re-recorded; failed writes warn instead of raising. *(new in 1.4.0)* |
 | `db_path` | `str` | `None` | Archive/disk-cache file (default: `TRENDSPYG_DB` env var, else the platform data dir). *(new in 1.4.0)* |
 | `gprop` | `str` | `''` | Google property to analyze: `''`/`'web'` (web search), `'images'`, `'news'`, `'youtube'` (YouTube search interest), `'froogle'` (Google Shopping). Validated up-front; part of the cache key. *(new in 1.5.0)* |
-| `cookies` | `bool \| str` | `False` | `'disk'` reuses Google's session cookies across Explore calls (a small JSON file beside the archive DB, or `TRENDSPYG_COOKIES`), so each browser session is a *returning visitor*. Measured 2026-08-19: after a burst Google refuses new visitors with its hard 429 page while a session carrying the saved jar is served. A refused jar is dropped automatically; `True` is rejected. Opt-in — it keeps a Google cookie on disk. *(new in 1.6.0)* |
-| `engine` | `str` | `'browser'` | How to reach Google. `'browser'` drives Chrome, as before. `'auto'` asks Google directly first (the requests pytrends made; about a second each while Google allows it) and starts Chrome only if that fails; after Google refuses, direct requests pause for five minutes. `'http'` never starts Chrome and raises `RateLimitError` when Google refuses. Same result shape either way. Measured 2026-10-02 from one machine: direct answers repeated each other (50 of 53 values identical 40 minutes apart) and carried the browser's dates and regions, but differed from a browser answer by up to 7 points, for reasons not established; Google refused direct requests after roughly a hundred in half an hour. Direct requests follow the `HTTPS_PROXY`/`HTTP_PROXY` environment variables; Chrome is not given the proxy, so `'auto'` can fall back without it; use `'http'` to keep every request on a proxy. *(new in 1.9.0)* |
+| `cookies` | `bool \| str` | `'disk'` | Keeps Google's anonymous visitor cookie in a small JSON file beside the archive DB (or `TRENDSPYG_COOKIES`) and presents it in later runs, so that at most the first run waits. A cookie still refused after a minute is dropped. `False` writes nothing; `True` is rejected. *(The default was `False` before 2.0.0.)* |
+| `engine` | `str` | `'auto'` | `'auto'` asks Google directly and starts Chrome only if that fails; `'http'` never starts Chrome; `'browser'` always does (10-30 s). The answers are identical (106 of 106 points in the same minute). Direct requests follow the `HTTPS_PROXY`/`HTTP_PROXY` environment variables; Chrome does not, so use `'http'` to keep every request on a proxy. *(The default was `'browser'` in 1.9.0.)* |
 
 **Returns** (dict format): a list of points, oldest first:
 
@@ -485,13 +500,13 @@ download_google_trends_explore(
     archive: bool = False,      # new in 1.4.0
     db_path: str = None,        # new in 1.4.0
     gprop: str = '',            # new in 1.5.0
-    cookies: bool | str = False, # new in 1.6.0
-    engine: str = 'browser',    # new in 1.9.0 — see download_google_trends_interest_over_time
+    cookies: bool | str = 'disk',
+    engine: str = 'auto',       # see download_google_trends_interest_over_time
 ) -> Dict[str, Any]   # ExploreEnvelope
 ```
 
-The full Explore picture for a keyword in a single browser load. `max_retries` /
-`retry_wait` tune the soft-throttle retry loop, and `cache` / `cache_ttl` /
+The full Explore picture for a keyword in one call. `max_retries` /
+`retry_wait` set how long to wait out a refusal, and `cache` / `cache_ttl` /
 `archive` / `db_path` behave exactly as in
 `download_google_trends_interest_over_time` above — with one addition: a cache
 hit returns the envelope with its **original** `fetched_at`, so the data's real
@@ -543,9 +558,9 @@ for q in env["related_queries"]["rising"][:5]:
 
 ```python
 def download_google_trends_comparison(
-    keywords: Sequence[str],        # 2-5 distinct terms, no commas
-    geo: str = 'US',
-    timeframe: str = 'today 12-m',
+    keywords: Sequence[str],        # 2-5 terms, or 1 with a list below
+    geo: str | Sequence[str] = 'US',              # a list since 2.0.0
+    timeframe: str | Sequence[str] = 'today 12-m',  # a list since 2.0.0
     category: int = 0,
     headless: bool = True,
     output_format: str = 'dict',    # 'dict' | 'json' | 'dataframe' | 'csv'
@@ -557,22 +572,40 @@ def download_google_trends_comparison(
     archive: bool = False,          # new in 1.4.0 — source 'explore_comparison'
     db_path: str = None,            # new in 1.4.0
     gprop: str = '',                # new in 1.5.0
-    cookies: bool | str = False,    # new in 1.6.0
-    engine: str = 'browser',        # new in 1.9.0 — see download_google_trends_interest_over_time
+    cookies: bool | str = 'disk',
+    engine: str = 'auto',           # see download_google_trends_interest_over_time
 ) -> Union[Dict[str, Any], str, pd.DataFrame]   # ComparisonEnvelope for dict/json
 ```
 
 Compare 2-5 keywords on **one shared 0-100 scale** — the pytrends `kw_list`
 use case. Google scales each single-keyword series independently, so fetching
 terms one at a time does **not** produce comparable numbers; this function
-loads Google's own comparison view (one browser load, not N) and returns its
-data.
+returns Google's own comparison.
+
+**One keyword across regions or years** *(2.0.0)*: give `geo` or `timeframe` as a
+list, with one entry per compared line. A term that appears more than once is
+named by what differs:
+
+```python
+env = download_google_trends_comparison(["coffee"], geo=["US", "GB", "FR"])
+env["averages"]     # {'coffee (US)': 75, 'coffee (GB)': 62, 'coffee (FR)': 9}
+env["geo"]          # 'US,GB,FR'
+
+env = download_google_trends_comparison(["coffee"], timeframe=["2024-01-01 2024-12-31", "2025-01-01 2025-12-31"])
+env["interest_over_time"][0]["dates"]    # each line's own period start (ISO 8601)
+env["interest_over_time"][0]["periods"]  # Google's wording, e.g. 'Jan 7 – 13, 2024'
+```
+
+Each keyword can also have its own region: `(["tea", "chai"], geo=["GB", "IN"])`.
+Compared time ranges must be date ranges of the same length. When regions are
+compared `interest_by_region` is `[]`: Google draws no combined map. These
+questions cannot be asked through Chrome.
 
 **Returns** (for `dict`/`json`) a `ComparisonEnvelope`:
 
 ```python
 {
-    "schema_version": "1.1",           # 1.1 since 1.5.0 (added gprop)
+    "schema_version": "1.2",           # 1.2 since 2.0.0 (dates, periods)
     "source": "explore_comparison",
     "keywords": ["bitcoin", "ethereum", "solana"],
     "geo": "US",
@@ -601,10 +634,8 @@ pytrends-style table instead: `date, <kw1>, ..., <kwN>, is_partial`.
 `include_geo=False` skips the region fetch (faster) — `interest_by_region` is
 then `[]`, the field is always present.
 
-**Limits (Google's, stated honestly):** at most 5 terms; terms containing a
-comma cannot be compared (the URL uses commas as separators); duplicates
-(case-insensitive) are rejected. Same rate-limit-sensitive path as the other
-Explore functions (~10-90s — not for polling).
+**Limits:** at most 5 lines and 100 characters per term, and no worldwide line beside a
+region. All three are Google's.
 
 **Example**
 
@@ -630,43 +661,44 @@ from trendspyg.compat.request import TrendReq
 from trendspyg.compat.exceptions import ResponseError, TooManyRequestsError
 ```
 
-**`TrendReq(hl="en-US", tz=360, geo="", timeout=(2, 5), proxies="", retries=0, backoff_factor=0, requests_args=None, *, cache=False, cookies=False, headless=True, engine="auto")`**
+**`TrendReq(hl="en-US", tz=360, geo="", timeout=(2, 5), proxies="", retries=0, backoff_factor=0, requests_args=None, *, cache=False, cookies="disk", headless=True, engine="auto")`**
 
 pytrends' arguments, plus four keyword-only trendspyg options:
 
 - `cache`: `False` or `"disk"`. Serve an identical recent payload from the
-  local disk cache with no browser session.
-- `cookies`: `False` or `"disk"`. Reuse Google's session cookies between
-  sessions (see [`clear_explore_cookies`](#clear_explore_cookies)).
+  local disk cache without asking Google.
+- `cookies`: `"disk"` (default) keeps Google's cookie between runs, `False` writes nothing (see [`clear_explore_cookies`](#clear_explore_cookies)).
 - `headless`: run Chrome without a window.
 - `engine`: `"auto"` (default) asks Google directly and opens a browser
-  session only if Google refuses; `"browser"` always uses the browser;
+  session only if that fails; `"browser"` always uses the browser;
   `"http"` never starts Chrome. See `engine` on
   [`download_google_trends_interest_over_time`](#download_google_trends_interest_over_time).
 
 `hl` sets the language of `suggestions()` and `categories()`. `tz`, `timeout`,
-`retries`, `backoff_factor` and `requests_args` are accepted and not applied.
-`proxies` (or `requests_args["proxies"]`) raises `InvalidParameterError`,
-because requests come from this machine's browser.
+`retries` and `backoff_factor` are accepted and not applied. `proxies` *(2.0.0)*
+takes pytrends' list of proxy URLs (or `requests_args={"proxies": {...}}`): every
+request goes through them, the next one is tried when one fails or is refused, and
+Chrome is never started, because it would connect from your own address.
 
 | Method | Returns | Served by |
 |---|---|---|
-| `build_payload(kw_list, cat=0, timeframe="today 5-y", geo="", gprop="")` | `None`; validates 1-5 keywords, geo, category and property before any browser starts | - |
-| `interest_over_time()` | DataFrame: `date` index, one `int64` column per keyword, `isPartial` | one fetch per payload: direct, or a browser session if Google refuses |
+| `build_payload(kw_list, cat=0, timeframe="today 5-y", geo="", gprop="")` | `None`; validates everything before any request. `timeframe` may be a list, one date range per keyword *(2.0.0)* | - |
+| `interest_over_time()` | DataFrame: `date` index, one `int64` column per keyword, `isPartial` | one fetch per payload |
 | `interest_by_region(resolution="COUNTRY", inc_low_vol=False, inc_geo_code=False)` | DataFrame: sorted `geoName` index, optional `geoCode`, one `int64` column per keyword | the same fetch |
-| `related_queries()` | `{kw: {"top": DataFrame or None, "rising": DataFrame or None}}` with `query`, `value` | the same fetch (after a browser fallback, one more session per keyword for 2-5 keywords) |
+| `related_queries()` | `{kw: {"top": DataFrame or None, "rising": DataFrame or None}}` with `query`, `value` | the same fetch |
 | `related_topics()` | `{kw: {"rising": None, "top": None}}` and a `CompatWarning` | - |
 | `suggestions(keyword)` | `[{"mid", "title", "type"}, ...]` | HTTP |
 | `categories()` | Google's category tree | HTTP |
 | `trending_searches(pn="united_states")` | one-column DataFrame of searches | Trending Now RSS |
 | `today_searches(pn="US")` | Series `query` | Trending Now RSS |
-| `realtime_trending_searches(pn="US", cat="all", count=300)` | DataFrame `title`, `entityNames` | Trending Now RSS |
-| `top_charts(...)`, `multirange_interest_over_time()`, `get_historical_interest(...)` | raise `NotImplementedError` | - |
+| `realtime_trending_searches(pn="US", cat="all", count=300)` | DataFrame `title`, `entityNames` (related searches); `cat` takes pytrends' letters or a category name | the full Trending Now list *(2.0.0)* |
+| `multirange_interest_over_time()` | pytrends' table: a date and a value column per range, averages first *(2.0.0)* | the same fetch |
+| `top_charts(...)`, `get_historical_interest(...)` | raise `NotImplementedError` | - |
 
 `interest_by_region` follows pytrends' rules for `resolution`: worldwide
 payloads serve `"COUNTRY"`; for `geo="US"`, `"REGION"` (states) and `"DMA"`
 (metro areas) work; other geos keep Google's own level. `"CITY"` raises
-`NotImplementedError`. `inc_low_vol=True` includes low-volume regions. Regions
+`NotImplementedError` (Google returns city names without values). `inc_low_vol=True` includes low-volume regions. Regions
 Google reports without data are omitted.
 
 Exceptions: a Google rate limit raises `TooManyRequestsError` (also a
@@ -747,7 +779,7 @@ clear_rss_cache()  # Clear all cached data
 
 ### clear_explore_cookies
 
-Delete the Explore session cookie jar written by `cookies="disk"` *(new in 1.6.0)*.
+Delete the cookie file written by `cookies="disk"`, the default since 2.0.0.
 
 ```python
 def clear_explore_cookies(path: Optional[str] = None) -> bool
@@ -844,8 +876,7 @@ download_google_trends_rss(geo="US", cache="disk")     # persistent cache
 download_google_trends_csv(geo="US", archive=True)     # CSV path archives too
 
 # Explore path (1.4.0): all three functions — interest_over_time, explore,
-# comparison. The disk cache matters most here: a hit skips a 10-40s
-# rate-limited browser run entirely.
+# comparison. A cache hit does not ask Google at all.
 download_google_trends_interest_over_time("bitcoin", cache="disk", archive=True)
 ```
 
@@ -911,7 +942,7 @@ prune_archive("2026-01-01", geo=None, source=None, db_path=None)  # -> deleted c
 ```
 
 Deletes snapshots fetched **strictly before** the cutoff (datetime or ISO
-string; `geo`/`source` narrow it). Nothing in the archive expires on its own —
+string; anything else raises `InvalidParameterError` *(2.0.0)*; `geo`/`source` narrow it). Nothing in the archive expires on its own —
 deletion is always explicit. Sizing: ~15 KB per RSS snapshot (roughly
 130-260 MB/year at hourly cadence); ~4-26 KB per Explore snapshot depending on
 timeframe and widgets. (Explore *cache* entries are separate and do expire: an
@@ -957,6 +988,12 @@ except RateLimitError as e:
 ---
 
 ## Configuration
+
+### Regions
+
+Keyword analysis accepts 3,681 regions and the trending functions 1,138 of them
+(countries, provinces, US states). `trendspyg list --type explore-regions` and
+`--type regions` print them. `COUNTRIES` and `US_STATES` below are the best-known part.
 
 ### Countries (125 total)
 
@@ -1017,11 +1054,12 @@ watch_google_trends_rss(
 ```
 
 Polls `download_google_trends_rss(geo, cache=False)` every `interval` seconds and
-yields each change between consecutive snapshots. The first poll is the baseline
+yields each change between consecutive snapshots. A failed poll warns and the watch
+goes on; it raises after five in a row, or if the first poll fails *(2.0.0)*. The first poll is the baseline
 (yields nothing). `iterations=None` runs until the caller stops iterating; otherwise
 it stops after N polls. Filters: `min_volume`, `events`, `keywords` (see
-`filter_changes`). `webhook` POSTs each change as JSON (fire-and-forget). RSS-only —
-safe for continuous polling. Use `archive=True, db_path="trends.sqlite3"` to retain polls, including the baseline. `include_context=True` adds `geo` and `observed_at` to each event (monitor schema 1.1); defaults keep the six-field event shape.
+`filter_changes`); unknown events and intervals are refused at the call.
+`webhook` POSTs each change as JSON (fire-and-forget). Use `archive=True, db_path="trends.sqlite3"` to retain polls, including the baseline. `include_context=True` adds `geo` and `observed_at` to each event (monitor schema 1.1); defaults keep the six-field event shape.
 
 ### diff_trends / filter_changes / post_webhook
 
@@ -1071,17 +1109,17 @@ Claude Desktop (`claude_desktop_config.json`):
 | Tool | Speed | Browser | Returns |
 |------|-------|---------|---------|
 | `suggest_keywords(keyword, language="en-US")` | network-dependent; cached repeats instant | No | `{query, language, count, suggestions: [{mid, title, type}]}` |
-| `get_trending_now(geo, archive=False)` | ~0.2–2s | No | `NormalizedEnvelope` (~10–20 trends + news) |
+| `get_trending_now(geo, archive=False)` | ~0.2–2s | No | `NormalizedEnvelope` (top 10 + news) |
 | `compare_trending(geos, compact=False, archive=False)` | ~0.2–2s/geo | No | `{geo: NormalizedEnvelope}`, 1–20 geos; `compact=true` keeps keyword/rank/volume_min/is_active per trend only (~16× smaller) *(1.6.0)* |
 | `get_trend_changes(geo, archive=False)` | ~0.2–2s | No | new/dropped/volume/rank changes since last call |
-| `list_supported_options()` | instant | No | geo codes, categories, hours, timeframes |
-| `get_interest_over_time(keyword, geo, timeframe, gprop)` | ~10–40s fresh; instant on cached repeats *(1.4.0)* | **Yes** | `[{date, value, is_partial}]` — `gprop` selects web/YouTube/News/Images/Shopping *(1.5.0)* |
-| `compare_interest_over_time(keywords, geo, timeframe, gprop)` | ~10–40s fresh; instant on cached repeats *(1.4.0)* | **Yes** | `ComparisonEnvelope` — 2–5 keywords, one shared scale *(new in 1.1.0)* |
-| `get_trending_full(geo, hours, category, archive=False)` | ~10–15s | **Yes** | `NormalizedEnvelope` (480+ trends) |
+| `list_supported_options(country="")` | instant | No | geo codes, categories, hours, timeframes; with `country`, its sub-regions *(2.0.0)* |
+| `get_interest_over_time(keyword, geo, timeframe, gprop)` | ~1s; instant on cached repeats | Fallback | `[{date, value, is_partial}]` — `gprop` selects web/YouTube/News/Images/Shopping *(1.5.0)* |
+| `compare_interest_over_time(keywords, geo, timeframe, gprop)` | ~1s; instant on cached repeats | Fallback | `ComparisonEnvelope` — keywords, regions or date ranges on one scale (`geo` / `timeframe` as lists: *2.0.0*) |
+| `get_trending_full(geo, hours, category, archive=False)` | 1–4s | Fallback | `NormalizedEnvelope` (hundreds of trends for a large country) |
 | `get_trending_history(geo, keyword, start, end, limit)` | instant | No | compact archived snapshots + keyword timeline *(new in 1.3.0; local archive only)* |
 
-Tools read Google data; optional archiving writes only to the local database. Enable `archive=true` on the Trending Now fetch tools from the first call to build history. Cached reads do not add observations; `get_trend_changes(archive=true)` performs a fresh poll. The browser-backed tools carry explicit latency and
-rate-limit warnings in their descriptions so agents prefer the fast RSS tools.
+Tools read Google data; optional archiving writes only to the local database. Enable `archive=true` on the Trending Now fetch tools from the first call to build history. Cached reads do not add observations; `get_trend_changes(archive=true)` performs a fresh poll. When a tool fails, the agent is told why, on both SDK lines *(2.0.0)*.
+The interest tools wait at most 24 s for a refusing Google, then ask to be called again.
 Since 1.4.0 the two interest tools use the Explore disk cache: an identical
 repeat question within the freshness window (1h for `"now *"` timeframes, 24h
 otherwise) answers instantly, and the cache survives server restarts.
@@ -1157,5 +1195,5 @@ async with aiohttp.ClientSession() as session:
 
 ```python
 from trendspyg import __version__
-print(__version__)  # '1.9.0'
+print(__version__)  # '2.0.0'
 ```

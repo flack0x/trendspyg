@@ -13,16 +13,17 @@ and test on every Python trendspyg supports (3.8+); only ``build_server()``
 touches the ``mcp`` SDK, which requires Python 3.10+.
 """
 
-import shutil
-import tempfile
-from typing import Any, Dict, List, Optional, cast
+import functools
+from typing import Any, Callable, Dict, List, Optional, Type, Union, cast
 
 from .archive import get_keyword_history, read_archive
 from .config import CATEGORIES, COUNTRIES, TIME_PERIODS, US_STATES
 from .downloader import download_google_trends_csv
+from .exceptions import TrendspygException
 from .explore import download_google_trends_comparison, download_google_trends_interest_over_time
 from .keywords import get_keyword_suggestions
 from .monitor import diff_trends
+from .regions import region_names, validate_explore_geo, validate_geo
 from .rss_downloader import (
     download_google_trends_rss,
     download_google_trends_rss_batch,
@@ -36,19 +37,15 @@ _INSTRUCTIONS = (
     "Choose the intended title/type explicitly, then pass its mid to an interest tool; "
     "keep the ID-to-label mapping when explaining results. Suggestions are not "
     "a popularity ranking and empty suggestions do not mean zero interest. "
-    "Live Google Trends data. Prefer get_trending_now / compare_trending / "
-    "get_trend_changes — they answer in seconds. get_interest_over_time, "
-    "compare_interest_over_time (~10-40s) and get_trending_full (~10-15s) drive "
-    "a real Chrome browser: they need Chrome installed on this machine and are "
-    "rate-limited by Google — never call them in a loop (roughly 8-10 fresh browser "
-    "sessions in a short burst triggers Google's hard 429 block for this machine's "
-    "IP, and a rate-limit error then means stop for tens of minutes at least, not "
-    "retry). Repeating an identical "
-    "interest/compare request is instant though: results are served from a "
-    "local disk cache while fresh (1h for 'now *' timeframes, 24h otherwise). "
-    "The two interest tools reuse Google's session cookies from a small file "
-    "beside that cache, so this machine looks like one returning visitor "
-    "(delete it with trendspyg.clear_explore_cookies()). "
+    "Live Google Trends data. Every tool answers in seconds and none needs a browser "
+    "in normal use. get_trending_now gives a region's top 10 with news; get_trending_full "
+    "gives the whole list with filters. get_interest_over_time and "
+    "compare_interest_over_time answer questions about a keyword's history; Google "
+    "allows roughly 90 such questions a minute from one address, and an identical "
+    "repeat is served from a local cache (1h for 'now *' timeframes, 24h otherwise). "
+    "If one fails with a rate-limit error, ask again after a minute or two: Google makes "
+    "this machine's cookie age a little first. The cookie is kept in a small file beside "
+    "the cache (delete it with trendspyg.clear_explore_cookies()). "
     "get_trending_history answers 'what WAS trending' instantly from this "
     "machine's local archive (no network; only covers fetches that were "
     "recorded with archiving on). Pass archive=true to Trending Now fetch tools "
@@ -57,8 +54,8 @@ _INSTRUCTIONS = (
 
 _MAX_COMPARE_GEOS = 20
 
-# Shorter retry profile: 44s browser-work budget checked between phases.
-# Driver setup/download and cleanup are separate; this is not a whole-call SLA.
+# Wait at most 24 s while Google refuses: MCP clients commonly give up after 60 s,
+# and the cookie keeps ageing between calls.
 _EXPLORE_MAX_RETRIES = 4
 _EXPLORE_RETRY_WAIT = 6.0
 
@@ -68,11 +65,11 @@ _last_snapshots: Dict[str, List[Dict[str, Any]]] = {}
 
 
 def get_trending_now(geo: str = "US", archive: bool = False) -> Dict[str, Any]:
-    """Get what is trending on Google right now for a country or US state.
+    """Get what is trending on Google right now for a country or sub-region.
 
-    Fast (typically 0.2-2s, no browser). Returns a normalized envelope with ~10-20
-    trends: keyword, rank, search volume (text + numeric minimum), start
-    time, related queries, news articles with sources, and an image.
+    Fast (typically 0.2-2s, no browser). Returns a normalized envelope with at most 10
+    trends (get_trending_full has them all): keyword, rank, search volume
+    (text + numeric minimum), start time, related queries, news articles with sources, and an image.
     geo examples: "US", "GB", "JP", "US-CA". Use list_supported_options
     for the full list.
     Pass archive=true from the first fetch to record fresh observations locally
@@ -148,6 +145,7 @@ def get_trend_changes(geo: str = "US", archive: bool = False) -> Dict[str, Any]:
     for get_trending_history. Cached reads do not add history; use
     get_trend_changes(archive=true) to record a fresh poll when needed.
     """
+    geo = validate_geo(geo)
     current = cast(
         List[Dict[str, Any]],
         download_google_trends_rss(geo=geo, output_format="dict", cache=False, archive=archive),
@@ -178,20 +176,31 @@ def get_trend_changes(geo: str = "US", archive: bool = False) -> Dict[str, Any]:
     }
 
 
-def list_supported_options() -> Dict[str, Any]:
-    """List every supported geo code plus the filters get_trending_full accepts.
+def list_supported_options(country: str = "") -> Dict[str, Any]:
+    """List the supported region codes and the filters get_trending_full accepts.
 
-    Instant (no network). Returns 125 country codes, 51 US state codes,
-    the category keys and hour windows for get_trending_full, and
-    timeframe examples for get_interest_over_time.
+    Instant (no network). Returns the 125 countries with a Trending Now list,
+    the US states, the category keys and hour windows for get_trending_full,
+    and timeframes for get_interest_over_time. Pass country (e.g. "GB") to also
+    get its sub-regions: trending_regions work in every tool,
+    interest_regions (US metro areas included) only in the interest tools.
     """
-    return {
+    options: Dict[str, Any] = {
         "countries": dict(COUNTRIES),
         "us_states": dict(US_STATES),
         "csv_categories": sorted(CATEGORIES),
         "csv_hours": sorted(TIME_PERIODS),
         "explore_timeframe_examples": ["now 7-d", "today 1-m", "today 12-m", "today 5-y", "all"],
     }
+    if country:
+        prefix = validate_explore_geo(country).split("-")[0] + "-"
+        for name, explore in (("trending_regions", False), ("interest_regions", True)):
+            options[name] = {
+                code: label
+                for code, label in region_names(explore=explore).items()
+                if code.startswith(prefix)
+            }
+    return options
 
 
 def get_interest_over_time(
@@ -199,22 +208,16 @@ def get_interest_over_time(
 ) -> List[Dict[str, Any]]:
     """Get Google's 0-100 relative search interest for a keyword over time.
 
-    SLOW on a fresh fetch: drives a real Chrome browser against Google's
-    Explore page — typically 10-40 seconds. Page loads and widget requests
-    have timeouts, with a 44s browser-work budget between phases; driver
-    setup/download and cleanup add time. Requires Chrome on this machine; Google
-    rate-limits it aggressively — NEVER poll it or call it in a loop (roughly
-    8-10 fresh sessions in a short burst triggers Google's hard 429 block for
-    this machine's IP); if it fails with a rate-limit error, stop for tens of
-    minutes at least — do not retry. Repeating an
-    IDENTICAL request is instant: results come from a local disk cache while
-    fresh (up to 1h old for "now *" timeframes, 24h otherwise). Sessions
-    reuse Google's cookies (a small file beside the cache) so this machine
-    looks like one returning visitor — Google refuses new visitors first.
-    Returns [{date, value, is_partial}, ...]; a keyword Google has no data
-    for comes back as all zeros (Google's own answer). timeframe examples:
-    "now 7-d", "today 12-m", "today 5-y", "all". gprop selects the Google
-    property: "" (web search, default), "youtube" (YouTube search interest),
+    Takes about a second (up to 25 s while Google is refusing); an identical
+    repeat is instant from a local cache (up to 1h old for "now *" timeframes,
+    24h otherwise). On a rate-limit error ask again after a minute or two.
+    Returns [{date, value, is_partial}, ...]; an empty list or all zeros means
+    Google has no data for the keyword. keyword: up to 100 characters.
+    geo: any region from list_supported_options, "" for worldwide.
+    timeframe: "now 1-H", "now 4-H", "now 1-d", "now 7-d", "today 1-m",
+    "today 3-m", "today 12-m", "today 5-y", "all", or dates as
+    "YYYY-MM-DD YYYY-MM-DD" (Google has no "today 6-m": use dates).
+    gprop selects the Google property: "" (web search, default), "youtube",
     "images", "news", or "froogle" (Google Shopping).
     """
     points = download_google_trends_interest_over_time(
@@ -232,25 +235,24 @@ def get_interest_over_time(
 
 
 def compare_interest_over_time(
-    keywords: List[str], geo: str = "US", timeframe: str = "today 12-m", gprop: str = ""
+    keywords: List[str],
+    geo: Union[str, List[str]] = "US",
+    timeframe: Union[str, List[str]] = "today 12-m",
+    gprop: str = "",
 ) -> Dict[str, Any]:
-    """Compare 2-5 keywords' search interest on ONE shared 0-100 scale.
+    """Compare 2-5 keywords, regions or date ranges on ONE shared 0-100 scale.
 
     Use this (not repeated get_interest_over_time calls) to compare terms:
     Google scales each single-keyword series independently, so only this
-    comparison returns directly comparable numbers. SLOW on a fresh fetch:
-    drives a real Chrome browser — typically 10-40 seconds (fail-fast retry
-    profile; 44s browser-work budget between phases, plus driver setup and cleanup).
-    Requires Chrome on this machine; rate-limited by Google — NEVER poll it
-    or call it in a loop (roughly 8-10 fresh sessions in a short burst
-    triggers Google's hard 429 block for this machine's IP; a rate-limit
-    error means stop for tens of minutes at least, not retry). Repeating an
-    IDENTICAL comparison is instant:
-    results come from a local disk cache while fresh (up to 1h old for
-    "now *" timeframes, 24h otherwise). Returns {keywords, averages:
-    {kw: 0-100}, interest_over_time: [{date, values: {kw: 0-100},
-    is_partial}], ...}. keywords: 2-5 distinct terms, no commas. timeframe
-    examples: "now 7-d", "today 12-m", "today 5-y". gprop selects the Google
+    comparison returns directly comparable numbers. Takes about a second (up to
+    25 s while Google is refusing); an identical repeat is instant from a local
+    cache. On a rate-limit error ask again after a minute or two.
+    keywords: 2-5 terms; or ONE term with geo as a list of regions
+    (["US", "GB"]) or timeframe as a list of equally long date ranges, to
+    compare it with itself (its lines are then named like "coffee (US)").
+    Returns {keywords, averages: {line: 0-100}, interest_over_time: [{date,
+    values: {line: 0-100}, is_partial}], ...}. timeframe: as in
+    get_interest_over_time. gprop selects the Google
     property: "" (web, default), "youtube", "images", "news", "froogle".
     """
     envelope = cast(
@@ -260,7 +262,7 @@ def compare_interest_over_time(
             geo=geo,
             timeframe=timeframe,
             output_format="dict",
-            include_geo=False,  # keep the call inside the fail-fast time budget
+            include_geo=False,  # one question fewer; the averages answer "which is bigger"
             max_retries=_EXPLORE_MAX_RETRIES,
             retry_wait=_EXPLORE_RETRY_WAIT,
             cache="disk",
@@ -274,11 +276,11 @@ def compare_interest_over_time(
 def get_trending_full(
     geo: str = "US", hours: int = 24, category: str = "all", archive: bool = False
 ) -> Dict[str, Any]:
-    """Get the full trending list (480+ trends) with time and category filters.
+    """Get the full trending list (hundreds of trends) with time and category filters.
 
-    SLOW: drives a real Chrome browser (~10-15 seconds, requires Chrome on
-    this machine). Use only when get_trending_now's ~20 trends are not
-    enough or you need category/time filtering. hours: 4, 24, 48 or 168.
+    Takes 1-4 seconds, no browser. Large: a big country has several hundred
+    trends, so filter by category when you can. No news articles (those come
+    from get_trending_now). hours: 4, 24, 48 or 168.
     category examples: "all", "sports", "entertainment" — see
     list_supported_options. Returns the same normalized envelope shape as
     get_trending_now.
@@ -286,22 +288,12 @@ def get_trending_full(
     for get_trending_history. Cached reads do not add history; use
     get_trend_changes(archive=true) to record a fresh poll when needed.
     """
-    tmp_dir = tempfile.mkdtemp(prefix="trendspyg_mcp_")
-    try:
-        envelope = cast(
-            Dict[str, Any],
-            download_google_trends_csv(
-                geo=geo,
-                hours=hours,
-                category=category,
-                download_dir=tmp_dir,
-                normalize=True,
-                archive=archive,
-            ),
-        )
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-    return envelope
+    return cast(
+        Dict[str, Any],
+        download_google_trends_csv(
+            geo=geo, hours=hours, category=category, normalize=True, archive=archive
+        ),
+    )
 
 
 def get_trending_history(
@@ -381,7 +373,8 @@ def suggest_keywords(keyword: str, language: str = "en-US") -> Dict[str, Any]:
     Apple/Technology company), then pass its mid to get_interest_over_time or
     compare_interest_over_time. Retain the ID-to-label mapping in your answer.
     These are matching suggestions, not related searches or a popularity ranking;
-    count=0 means no candidates were offered, not zero search interest.
+    count=0 means no candidates were offered, not zero search interest. Google's
+    lookup fails for some common words: add a describing one ("apple company").
     """
     suggestions = get_keyword_suggestions(keyword, language)
     return {
@@ -425,14 +418,34 @@ def _report_trendspyg_version(server: Any) -> None:
             return
 
 
+def _with_error_text(fn: Callable[..., Any], tool_error: Type[Exception]) -> Callable[..., Any]:
+    """Let a failing tool tell the agent why.
+
+    SDK v2 replaces any other exception's text with "Error executing tool
+    NAME", which hid "stop, Google is refusing" from the agent; ``ToolError``
+    is the SDK's way to pass a message on.
+    """
+
+    @functools.wraps(fn)
+    def tool(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except (TrendspygException, ImportError, ValueError) as exc:
+            raise tool_error(f"{type(exc).__name__}: {exc}") from exc
+
+    return tool
+
+
 def build_server() -> Any:
     """Build the MCP server (SDK v2 or v1) with all trendspyg tools registered."""
     try:  # mcp SDK v2 (2.x)
         from mcp.server.mcpserver import MCPServer
+        from mcp.server.mcpserver.exceptions import ToolError
         from mcp_types import ToolAnnotations
     except ImportError:
         try:  # mcp SDK v1 line (1.27+)
             from mcp.server.fastmcp import FastMCP as MCPServer
+            from mcp.server.fastmcp.exceptions import ToolError
             from mcp.types import ToolAnnotations
         except ImportError as exc:
             raise ImportError(
@@ -450,7 +463,7 @@ def build_server() -> Any:
         _report_trendspyg_version(server)
     annotations = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
     for fn in _TOOLS:
-        server.tool(annotations=annotations)(fn)
+        server.tool(annotations=annotations)(_with_error_text(fn, ToolError))
     return server
 
 

@@ -17,6 +17,8 @@ Use Cases:
 """
 
 import asyncio
+import time
+import warnings
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional, Union, cast
@@ -27,10 +29,13 @@ if TYPE_CHECKING:
     import pandas as pd
     import aiohttp
 
+from . import _net
+from ._trending import explore_url
 from .archive import _disk_cache_get_safely, _disk_cache_set_safely, _store_snapshot_safely
-from .config import COUNTRIES, DEFAULT_GEO, US_STATES
-from .exceptions import DownloadError, InvalidParameterError, RateLimitError
+from .config import DEFAULT_GEO
+from .exceptions import DownloadError, InvalidParameterError, RateLimitError, TrendspygException
 from .normalize import _now_iso, normalize_rss
+from .regions import validate_geo
 from .utils import _parse_traffic_to_min, get_rss_cache
 
 # Type aliases
@@ -63,6 +68,12 @@ def _rss_result(
     return _format_output(trends, output_format, include_images, include_articles)
 
 
+#: Seconds before asking again when Google refuses a feed. Measured 2026-12-24 after
+#: several hundred feeds: refusals hit single requests at random (3 of 12, whoever
+#: asked), while others in the same second were answered.
+_REFUSAL_WAITS = (2.0, 5.0)
+
+
 def _handle_http_error(status_code: int, geo: str, url: str) -> None:
     """
     Raise appropriate exception based on HTTP status code.
@@ -73,10 +84,10 @@ def _handle_http_error(status_code: int, geo: str, url: str) -> None:
         raise RateLimitError(
             f"Rate limit exceeded (HTTP {status_code})\n\n"
             "Google is temporarily blocking requests. Solutions:\n"
-            "• Wait 1-2 minutes before trying again\n"
+            "• Wait a minute or two before trying again\n"
             "• Reduce request frequency (add delays between calls)\n"
             "• Use caching: results are cached for 5 minutes by default\n"
-            "• For batch operations, use max_concurrent=5 or delay=0.5\n\n"
+            "• For batch operations, on_error='skip' keeps what was fetched\n\n"
             f"Geo: {geo} | URL: {url}"
         )
     elif status_code == 404:
@@ -167,9 +178,7 @@ def _parse_rss_xml(
             "traffic": traffic,
             "traffic_min": _parse_traffic_to_min(traffic),
             "published": published,
-            "explore_link": (
-                f"https://trends.google.com/trends/explore?q={trend}&geo={geo}&hl=en-US"
-            ),
+            "explore_link": explore_url(trend or "", geo),
         }
 
         # Add image if requested
@@ -337,41 +346,6 @@ def _format_output(
         )
 
 
-def _validate_geo_rss(geo: str) -> str:
-    """Validate geo parameter for RSS.
-
-    Args:
-        geo: Country code (e.g., 'US', 'GB')
-
-    Returns:
-        Validated geo code (uppercase)
-
-    Raises:
-        InvalidParameterError: If geo is invalid
-    """
-    geo = geo.upper()
-
-    if geo in COUNTRIES or geo in US_STATES:
-        return geo
-
-    # Suggest similar matches
-    similar = [
-        code
-        for code in list(COUNTRIES.keys()) + list(US_STATES.keys())
-        if geo and code.startswith(geo[0])
-    ][:5]
-    if geo == "UK":
-        similar = ["GB"]
-
-    error_msg = f"Invalid geo code '{geo}'."
-    if similar:
-        error_msg += f" Did you mean: {', '.join(similar)}?"
-    error_msg += f"\n\nAvailable: {len(COUNTRIES)} countries, {len(US_STATES)} US states"
-    error_msg += "\nSee trendspyg.config.COUNTRIES and trendspyg.config.US_STATES"
-
-    raise InvalidParameterError(error_msg)
-
-
 def download_google_trends_rss(
     geo: str = DEFAULT_GEO,
     output_format: OutputFormat = "dict",
@@ -388,8 +362,8 @@ def download_google_trends_rss(
     """
     Download Google Trends RSS feed data with rich media content.
 
-    **Fast alternative to CSV download** (typically 0.2-2s vs ~10s):
-    - Returns ~10-20 current trending topics
+    **News context for the top of the list** (typically 0.2-2s):
+    - Returns at most 10 current trends (all that Google puts in the feed)
     - Includes images, news articles, headlines
     - No time filtering (always current trends)
     - Perfect for real-time monitoring and qualitative research
@@ -405,12 +379,12 @@ def download_google_trends_rss(
     - ✅ Publication timestamp
     - ✅ Traffic volume
 
-    **NOT Provided (use CSV for these):**
+    **NOT Provided (use download_google_trends_csv, 1-4s, no browser):**
     - ❌ Start/end timestamps
     - ❌ Related search breakdown
     - ❌ Time period filtering
     - ❌ Category filtering
-    - ❌ Large dataset (480 trends)
+    - ❌ The full list (hundreds of trends)
 
     **When to use RSS:**
     - Journalism: Need news articles + sources quickly
@@ -419,7 +393,7 @@ def download_google_trends_rss(
     - Visual content: Images for presentations/articles
 
     **When to use CSV instead:**
-    - Need >20 trends (CSV has 480)
+    - Need more than 10 trends
     - Need time filtering (4h, 24h, 48h, 7d)
     - Need category filtering (sports, tech, etc.)
     - Need historical context (start/end times)
@@ -427,7 +401,7 @@ def download_google_trends_rss(
 
     Args:
         geo: Country/region code (e.g., 'US', 'GB', 'US-CA')
-              Supports 125 countries + 51 US states
+              Supports 125 countries + 1,013 sub-regions
         output_format: Output format
             - 'dict' (default): List of dictionaries (Python native)
             - 'dataframe': pandas DataFrame (requires pandas)
@@ -493,9 +467,9 @@ def download_google_trends_rss(
         >>> trends = download_google_trends_rss(geo='US', cache=False)
 
     Performance:
-        - Speed: typically 0.2-2 seconds depending on network (vs ~10s for
-          CSV); instant if cached
-        - Trends: ~10-20 items
+        - Speed: typically 0.2-2 seconds depending on network;
+          instant if cached
+        - Trends: at most 10 items
         - Data size: ~50-100KB
         - Update frequency: ~9 times per hour
         - Cache TTL: 5 minutes (configurable via set_rss_cache_ttl)
@@ -521,7 +495,7 @@ def download_google_trends_rss(
         }
     """
     # Validate parameters
-    geo = _validate_geo_rss(geo)
+    geo = validate_geo(geo)
     # Fail fast on a bad output_format BEFORE any network fetch — a cache miss
     # would otherwise hit Google and only raise later from _format_output.
     if not normalize and output_format not in ("dict", "dataframe", "json", "csv"):
@@ -563,7 +537,11 @@ def download_google_trends_rss(
 
     try:
         # Fetch RSS feed
-        response = requests.get(url, timeout=10)
+        for wait in (*_REFUSAL_WAITS, None):
+            response = requests.get(url, timeout=10, proxies=_net.proxies())
+            if response.status_code != 429 or wait is None:
+                break
+            time.sleep(wait)
         response.raise_for_status()
 
     except requests.HTTPError as e:
@@ -667,7 +645,7 @@ async def download_google_trends_rss_async(
 
     Args:
         geo: Country/region code (e.g., 'US', 'GB', 'US-CA')
-              Supports 125 countries + 51 US states
+              Supports 125 countries + 1,013 sub-regions
         output_format: Output format
             - 'dict' (default): List of dictionaries (Python native)
             - 'dataframe': pandas DataFrame (requires pandas)
@@ -753,7 +731,7 @@ async def download_google_trends_rss_async(
         )
 
     # Validate parameters
-    geo = _validate_geo_rss(geo)
+    geo = validate_geo(geo)
     # Fail fast on a bad output_format BEFORE any network fetch — a cache miss
     # would otherwise hit Google and only raise later from _format_output.
     if not normalize and output_format not in ("dict", "dataframe", "json", "csv"):
@@ -801,10 +779,14 @@ async def download_google_trends_rss_async(
             session = aiohttp.ClientSession()
 
         try:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as response:
-                if response.status != 200:
-                    _handle_http_error(response.status, geo, url)
-                content = await response.read()
+            for wait in (*_REFUSAL_WAITS, None):
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as response:
+                    if response.status == 200:
+                        content = await response.read()
+                        break
+                    if response.status != 429 or wait is None:
+                        _handle_http_error(response.status, geo, url)
+                await asyncio.sleep(wait or 0)
 
         except aiohttp.ClientResponseError as e:
             _handle_http_error(e.status, geo, url)
@@ -869,6 +851,38 @@ async def download_google_trends_rss_async(
     )
 
 
+def _check_batch(geos: Any, on_error: str) -> None:
+    """Reject a bad region or option before the first request, not halfway through."""
+    if isinstance(geos, str):
+        raise InvalidParameterError(f"geos must be a list of region codes, e.g. [{geos!r}].")
+    if on_error not in ("raise", "skip"):
+        raise InvalidParameterError(f"Invalid on_error: {on_error!r}. Use 'raise' or 'skip'.")
+    for geo in geos:
+        validate_geo(geo)
+
+
+def _finish_batch(
+    geos: List[str], results: Dict[str, Any], errors: Dict[str, Exception], on_error: str
+) -> Dict[str, Any]:
+    """Return a batch's results; report failures without losing what was fetched."""
+    if not errors:
+        return results
+    missing = [geo for geo in geos if geo not in results]
+    summary = (
+        f"Fetched {len(results)} of {len(results) + len(missing)} regions; "
+        f"missing: {', '.join(missing[:10])}{', ...' if len(missing) > 10 else ''}."
+    )
+    first = next(iter(errors.values()))
+    if on_error == "skip":
+        reason = str(first).splitlines()[0]
+        warnings.warn(f"trendspyg batch: {summary} First error: {reason}", RuntimeWarning, 3)
+        return results
+    first.args = (f"{first}\n\n{summary} The fetched ones are in this exception's .results.",)
+    if isinstance(first, TrendspygException):
+        first.results, first.errors = results, errors
+    raise first
+
+
 def download_google_trends_rss_batch(
     geos: List[str],
     include_images: bool = True,
@@ -881,6 +895,7 @@ def download_google_trends_rss_batch(
     db_path: Optional[str] = None,
     *,
     cache: Union[bool, str] = True,
+    on_error: str = "raise",
 ) -> Dict[str, Union[List[Dict], Dict[str, Any]]]:
     """
     Download RSS trends for multiple countries/regions with progress tracking.
@@ -904,14 +919,20 @@ def download_google_trends_rss_batch(
                persistent caching across processes (same as a single-region call).
         db_path: Archive file (default: TRENDSPYG_DB env var, else the
                  platform data directory)
+        on_error: "raise" (default) or "skip": return the regions that worked
+                  and warn about the others
 
     Returns:
         Dict mapping geo code to list of trends: {'US': [...], 'GB': [...]}
         (or geo -> NormalizedEnvelope dict when normalize=True)
 
     Raises:
-        InvalidParameterError: If any geo code is invalid
-        DownloadError: If any RSS fetch fails
+        InvalidParameterError: If any geo code is invalid (checked before the
+            first request)
+        DownloadError, RateLimitError: If a region failed, after the others were
+            tried. The exception carries the fetched data in ``.results`` and
+            every failure in ``.errors``. When Google refuses (RateLimitError),
+            the remaining regions are not requested.
 
     Examples:
         >>> # Fetch 5 countries with progress bar
@@ -948,7 +969,9 @@ def download_google_trends_rss_batch(
                 "Note: Install tqdm for progress bar: pip install trendspyg[cli]", file=sys.stderr
             )
 
+    _check_batch(geos, on_error)
     results: Dict[str, Union[List[Dict], Dict[str, Any]]] = {}
+    errors: Dict[str, Exception] = {}
 
     # Create iterator with optional progress bar
     iterator: Iterable[str] = geos
@@ -956,18 +979,23 @@ def download_google_trends_rss_batch(
         iterator = tqdm(geos, desc="Fetching trends", unit="geo")
 
     for geo in iterator:
-        trends = download_google_trends_rss(
-            geo=geo,
-            output_format="dict",
-            include_images=include_images,
-            include_articles=include_articles,
-            max_articles_per_trend=max_articles_per_trend,
-            normalize=normalize,
-            cache=cache,
-            archive=archive,
-            db_path=db_path,
-        )
-        results[geo] = cast(Union[List[Dict], Dict[str, Any]], trends)
+        try:
+            trends = download_google_trends_rss(
+                geo=geo,
+                output_format="dict",
+                include_images=include_images,
+                include_articles=include_articles,
+                max_articles_per_trend=max_articles_per_trend,
+                normalize=normalize,
+                cache=cache,
+                archive=archive,
+                db_path=db_path,
+            )
+            results[geo] = cast(Union[List[Dict], Dict[str, Any]], trends)
+        except (DownloadError, RateLimitError) as exc:
+            errors[geo] = exc
+            if isinstance(exc, RateLimitError):
+                break  # asking on only prolongs the refusal
 
         # Optional delay between requests
         if delay > 0:
@@ -975,7 +1003,7 @@ def download_google_trends_rss_batch(
 
             time.sleep(delay)
 
-    return results
+    return _finish_batch(geos, results, errors, on_error)
 
 
 async def download_google_trends_rss_batch_async(
@@ -990,6 +1018,7 @@ async def download_google_trends_rss_batch_async(
     db_path: Optional[str] = None,
     *,
     cache: Union[bool, str] = True,
+    on_error: str = "raise",
 ) -> Dict[str, Union[List[Dict], Dict[str, Any]]]:
     """
     Download RSS trends for multiple countries/regions in parallel with progress.
@@ -1013,14 +1042,20 @@ async def download_google_trends_rss_batch_async(
                persistent caching across processes (same as a single-region call).
         db_path: Archive file (default: TRENDSPYG_DB env var, else the
                  platform data directory)
+        on_error: "raise" (default) or "skip": return the regions that worked
+                  and warn about the others
 
     Returns:
         Dict mapping geo code to list of trends: {'US': [...], 'GB': [...]}
         (or geo -> NormalizedEnvelope dict when normalize=True)
 
     Raises:
-        InvalidParameterError: If any geo code is invalid
-        DownloadError: If any RSS fetch fails
+        InvalidParameterError: If any geo code is invalid (checked before the
+            first request)
+        DownloadError, RateLimitError: If a region failed, after the others were
+            tried. The exception carries the fetched data in ``.results`` and
+            every failure in ``.errors``. When Google refuses (RateLimitError),
+            the remaining regions are not requested.
         ImportError: If aiohttp is not installed
 
     Examples:
@@ -1076,39 +1111,40 @@ async def download_google_trends_rss_batch_async(
                 "Note: Install tqdm for progress bar: pip install trendspyg[cli]", file=sys.stderr
             )
 
+    _check_batch(geos, on_error)
+    if max_concurrent < 1:
+        raise InvalidParameterError(f"max_concurrent must be at least 1 (got {max_concurrent}).")
     results: Dict[str, Union[List[Dict], Dict[str, Any]]] = {}
+    errors: Dict[str, Exception] = {}
     semaphore = asyncio.Semaphore(max_concurrent)
 
-    async def fetch_one(session: "aiohttp.ClientSession", geo: str) -> tuple:
+    async def fetch_one(session: "aiohttp.ClientSession", geo: str) -> None:
         async with semaphore:
-            trends = await download_google_trends_rss_async(
-                geo=geo,
-                output_format="dict",
-                include_images=include_images,
-                include_articles=include_articles,
-                max_articles_per_trend=max_articles_per_trend,
-                session=session,
-                normalize=normalize,
-                cache=cache,
-                archive=archive,
-                db_path=db_path,
-            )
-            return geo, trends
+            if any(isinstance(exc, RateLimitError) for exc in errors.values()):
+                return  # asking on only prolongs the refusal
+            try:
+                trends = await download_google_trends_rss_async(
+                    geo=geo,
+                    output_format="dict",
+                    include_images=include_images,
+                    include_articles=include_articles,
+                    max_articles_per_trend=max_articles_per_trend,
+                    session=session,
+                    normalize=normalize,
+                    cache=cache,
+                    archive=archive,
+                    db_path=db_path,
+                )
+                results[geo] = cast(Union[List[Dict], Dict[str, Any]], trends)
+            except (DownloadError, RateLimitError) as exc:
+                errors[geo] = exc
 
     async with aiohttp.ClientSession() as session:
         tasks = [fetch_one(session, geo) for geo in geos]
-
+        done: Any = asyncio.as_completed(tasks)
         if show_progress and has_tqdm:
-            # Use tqdm async progress bar
-            async for result in atqdm(
-                asyncio.as_completed(tasks), total=len(tasks), desc="Fetching trends", unit="geo"
-            ):
-                geo, trends = await result
-                results[geo] = trends
-        else:
-            # Without progress bar
-            for coro in asyncio.as_completed(tasks):
-                geo, trends = await coro
-                results[geo] = trends
+            done = atqdm(done, total=len(tasks), desc="Fetching trends", unit="geo")
+        for finished in done:
+            await finished
 
-    return results
+    return _finish_batch(geos, results, errors, on_error)

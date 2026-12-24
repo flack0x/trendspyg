@@ -5,35 +5,33 @@ analysis over time. A modern, actively maintained alternative to the archived
 `pytrends`.
 
 ```bash
-pip install trendspyg            # core (RSS path)
+pip install trendspyg            # core
 pip install trendspyg[all]       # + CLI, async, pandas/parquet
 pip install trendspyg[mcp]       # + MCP server for Claude & AI agents
 ```
 
 ## Three data paths
 
-**1.9.0:** pytrends code runs on trendspyg after changing its imports to
-`trendspyg.compat`, trending calls included. See
-[Migrating from pytrends](MIGRATING_FROM_PYTRENDS.md). 1.8.0 added topic
-lookup without Chrome. Start with
-[Interpreting data and workflows](INTERPRETING_DATA.md).
+**2.0.0:** no browser needed, every region Google has, one keyword compared
+across regions or years, and refusals waited out instead of reported as a block.
+What Google really limits is on one page, with the evidence:
+[Limits, tested](LIMITS.md). Coming from pytrends? See
+[Migrating from pytrends](MIGRATING_FROM_PYTRENDS.md).
 
 | Path | Answers | Speed | Chrome? |
 |---|---|---|---|
-| **RSS** | what's trending right now (10–20 trends + news/images) | sub-second\* | No |
-| **CSV** | what's trending right now (480+ trends, time/category filters) | ~10s | Yes |
-| **Explore** | how interest in a keyword moves — over time, by region, related queries, 2–5-keyword comparison, web/YouTube/News/Images/Shopping | ~10–40s (cached repeats instant) | Yes |
+| **RSS** | what's trending right now (top 10, with news and images) | sub-second\* | Never |
+| **Full list (CSV)** | what's trending right now (hundreds of trends, time/category filters) | 1-4 s | Fallback only |
+| **Explore** | how interest in a keyword moves: over time, by region, related queries, compared across keywords, regions or years; web/YouTube/News/Images/Shopping | about 1 s | Fallback only |
 
-\* Network-dominated; honest measured numbers per path live in
+\* Network-dominated; measured numbers per path live in
 [benchmarks](https://github.com/flack0x/trendspyg/tree/main/benchmarks).
 
-!!! warning "Explore is rate-limit sensitive"
-    Roughly 8–10 fresh browser sessions in a short burst (~15 min) is enough for Google to
-    serve its hard 429 block page to your IP — trendspyg raises `RateLimitError` at once, and
-    recovery takes tens of minutes at least. Space sessions out, reuse results with
-    `cache="disk"` (no browser run), and use the RSS path for anything you poll. Since
-    1.6.0, `cookies="disk"` makes each session a *returning visitor* (Google refuses new
-    visitors first) — opt-in, it keeps a Google cookie on disk.
+!!! tip "For anything you run repeatedly"
+    Pass `cache="disk"`. Google allows about 90 questions a minute
+    from one address and, when that address is busy, answers only cookies older than about
+    75 seconds. trendspyg waits up to 80 seconds for that and keeps the cookie, so it waits
+    only once.
 
 ## Sixty seconds of everything
 
@@ -48,11 +46,14 @@ from trendspyg import (
 # What's trending in the US right now?
 trends = download_google_trends_rss(geo="US", normalize=True)
 
-# How has interest in "bitcoin" moved this year? (cache: repeats skip the browser)
+# How has interest in "bitcoin" moved this year? (cache: repeats do not ask Google)
 series = download_google_trends_interest_over_time("bitcoin", cache="disk")
 
 # bitcoin vs ethereum on ONE shared 0-100 scale (the pytrends kw_list use case)
 env = download_google_trends_comparison(["bitcoin", "ethereum"])
+
+# ... or one keyword in several regions (new in 2.0.0)
+env = download_google_trends_comparison(["coffee"], geo=["US", "GB", "FR"])
 
 # YouTube search interest instead of web (new in 1.5.0)
 yt = download_google_trends_interest_over_time("bitcoin", gprop="youtube")
@@ -73,6 +74,7 @@ trendspyg history -k bitcoin --timeline
 
 ## Where to go next
 
+- **[Limits, tested](LIMITS.md)** — what Google really limits, with evidence.
 - **[API Reference](API.md)** — every function, parameter and returned shape.
 - **[CLI](CLI.md)** — all commands and flags.
 - **[Agents & MCP](AGENTS.md)** — the MCP server (9 tools for Claude and any

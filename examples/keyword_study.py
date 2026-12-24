@@ -3,7 +3,7 @@
 
 Install: pip install trendspyg[analysis] matplotlib
 Run: python examples/keyword_study.py --keyword coffee --output-dir coffee_study
-Requires Chrome. One fresh Explore call; repeats use disk cache and a saved cookie jar.
+One fresh Explore call; repeats use disk cache and a saved cookie jar.
 """
 
 import argparse
@@ -30,7 +30,6 @@ def main(keyword="coffee", geo="US", output_dir="keyword_study"):
         geo=geo,
         timeframe="today 12-m",
         cache="disk",
-        cookies="disk",
         archive=True,
         db_path=str(folder / "history.sqlite3"),
     )

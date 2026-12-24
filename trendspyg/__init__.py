@@ -2,19 +2,16 @@
 trendspyg - Free, open-source Python library for Google Trends data
 
 A modern, actively-maintained alternative to the archived pytrends.
-Supports 125 countries, 51 US states, 20 categories, and multiple output formats.
+Works in every region and category Google Trends covers.
 
 Three data paths:
-- **RSS Feed** (fast path): current trending topics with images & news
-  (typically 0.2-2s, network-dependent)
-- **CSV Export** (full path): ~480 current trends with time/category filtering (~10s)
-- **Explore** (keyword path): interest over time, related queries, and interest
-  by region for a specific term — the data pytrends was most used for
-
-Choose your data source:
-- Use RSS for: real-time monitoring, news context, images, qualitative research
-- Use CSV for: large trending datasets, time filtering, statistical analysis
-- Use Explore for: how interest in a keyword moves over time and where it peaks
+- **RSS feed** (``download_google_trends_rss``): the top 10 trends of a region,
+  with news articles and images (typically 0.2-2 s)
+- **Full list** (``download_google_trends_csv``): every current trend, hundreds
+  for a large country, with time and category filters (1-4 s, no browser)
+- **Explore** (``download_google_trends_explore``, ``..._interest_over_time``,
+  ``..._comparison``): how interest in a keyword moves over time, where it
+  peaks and what is searched alongside it; the data pytrends was used for
 """
 
 from .version import __version__
@@ -103,7 +100,7 @@ from .utils import (
 __all__ = [
     "__version__",
     # Core downloaders
-    "download_google_trends_csv",  # Full-featured CSV download (480 trends, filtering)
+    "download_google_trends_csv",  # The full trending list, with filters
     "download_google_trends_rss",  # Fast RSS download (rich media, news articles)
     "download_google_trends_rss_async",  # Async RSS download for parallel fetching
     "download_google_trends_rss_batch",  # Batch RSS download with progress bar
@@ -111,7 +108,7 @@ __all__ = [
     # Explore path (keyword analysis over time)
     "download_google_trends_interest_over_time",  # Keyword interest over time (pytrends core)
     "download_google_trends_explore",  # Full Explore: interest + related + geo
-    "download_google_trends_comparison",  # Compare 2-5 keywords on one relative scale (1.1.0)
+    "download_google_trends_comparison",  # Keywords, regions or years on one scale
     "clear_explore_cookies",  # Delete the cookie jar written by cookies="disk" (1.6.0)
     "get_keyword_suggestions",  # Resolve text to topic candidates (1.8.0)
     "KeywordSuggestion",

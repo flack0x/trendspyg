@@ -271,7 +271,7 @@ class TestCompareInterestOverTime:
 
 class TestGetTrendingFull:
     @patch("trendspyg.mcp_server.download_google_trends_csv")
-    def test_normalized_envelope_and_temp_dir_cleanup(self, mock_csv):
+    def test_normalized_envelope(self, mock_csv):
         mock_csv.return_value = ENVELOPE
 
         result = get_trending_full(geo="US", hours=48, category="sports")
@@ -281,17 +281,6 @@ class TestGetTrendingFull:
         assert kwargs["hours"] == 48
         assert kwargs["category"] == "sports"
         assert kwargs["normalize"] is True
-        # The scratch download dir must not outlive the call.
-        assert not os.path.exists(kwargs["download_dir"])
-
-    @patch("trendspyg.mcp_server.download_google_trends_csv")
-    def test_temp_dir_cleaned_even_on_failure(self, mock_csv):
-        mock_csv.side_effect = RuntimeError("Chrome exploded")
-
-        with pytest.raises(RuntimeError):
-            get_trending_full()
-
-        assert not os.path.exists(mock_csv.call_args[1]["download_dir"])
 
 
 ARCHIVED_ENVELOPE = {
@@ -433,7 +422,10 @@ class TestHandshakeVersion:
         mod.MCPServer = FakeServer
         types_mod = types.ModuleType("mcp_types")
         types_mod.ToolAnnotations = FakeAnnotations
+        errors_mod = types.ModuleType("mcp.server.mcpserver.exceptions")
+        errors_mod.ToolError = RuntimeError
         monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", mod)
+        monkeypatch.setitem(sys.modules, "mcp.server.mcpserver.exceptions", errors_mod)
         monkeypatch.setitem(sys.modules, "mcp_types", types_mod)
         return captured, __version__
 

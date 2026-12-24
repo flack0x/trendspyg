@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 import requests
 
+from . import _net
 from .exceptions import DownloadError, InvalidParameterError, ParseError, RateLimitError
 from .types import KeywordSuggestion
 from .utils import TTLCache
@@ -54,6 +55,10 @@ def get_keyword_suggestions(
     have different IDs. Results are suggestions, not a popularity ranking or
     an exhaustive catalog; an empty list means Google offered no candidates.
 
+    Google's lookup fails for some common words, on its own site too: on
+    2026-12-24 "apple" and "coffee" returned nothing and "iphone" an HTTP 500.
+    Adding a describing word helps: "apple company", "apple fruit".
+
     Args:
         keyword: Non-empty search text; leading/trailing whitespace is removed.
         language: Language tag for candidate labels, e.g. ``en-US``, ``fr`` or
@@ -94,13 +99,17 @@ def get_keyword_suggestions(
             _SUGGESTIONS_URL + quote(keyword, safe=""),
             params={"hl": language},
             timeout=timeout,
+            proxies=_net.proxies(),
         )
     except requests.RequestException as exc:
         raise DownloadError("Could not retrieve Google Trends topic suggestions.") from exc
     if response.status_code in (403, 429):
         raise RateLimitError("Google rate-limited topic lookup; stop and back off.")
     if not 200 <= response.status_code < 300:
-        raise DownloadError(f"Google topic lookup returned HTTP {response.status_code}.")
+        raise DownloadError(
+            f"Google topic lookup returned HTTP {response.status_code}. It does this for some "
+            "common words; adding a describing word helps ('java programming' for 'java')."
+        )
     result = _parse_suggestions(response.text)
     if cache:
         _cache.set(key, [item.copy() for item in result])

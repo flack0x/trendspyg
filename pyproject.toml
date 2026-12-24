@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trendspyg"
-version = "1.9.0"
-description = "Free, open-source Python library for Google Trends data: trending now, keyword interest over time, related queries, interest by region, 2-5-keyword comparison and YouTube/News/Images/Shopping interest. A maintained pytrends alternative with a pytrends-compatible TrendReq, a CLI and an MCP server for AI agents."
+version = "2.0.0"
+description = "Free, open-source Python library for Google Trends data: trending now, keyword interest over time, related queries, interest by region, comparison across keywords, regions and years, YouTube/News/Images/Shopping interest. No browser needed. A maintained pytrends alternative with a pytrends-compatible TrendReq, a CLI and an MCP server for AI agents."
 readme = "README.md"
 authors = [
     {name = "flack0x", email = "ali.marodis2@gmail.com"}
@@ -23,6 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Internet",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Scientific/Engineering :: Information Analysis",
@@ -114,7 +115,7 @@ trendspyg-mcp = "trendspyg.mcp_server:main"
 packages = ["trendspyg", "trendspyg.explore", "trendspyg.compat"]
 
 [tool.setuptools.package-data]
-trendspyg = ["py.typed"]
+trendspyg = ["py.typed", "_regions.json"]
 
 [tool.black]
 line-length = 100

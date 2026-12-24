@@ -1,10 +1,21 @@
 """Custom exceptions for trendspyg."""
 
+from typing import Any, Dict
+
 
 class TrendspygException(Exception):
-    """Base exception for all trendspyg errors."""
+    """Base exception for all trendspyg errors.
 
-    pass
+    Attributes:
+        results: Set by the batch functions: ``{geo: data}`` for every region
+            that was fetched, so one failure never loses the others.
+        errors: Set by the batch functions: ``{geo: exception}`` for the rest.
+    """
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self.results: Dict[str, Any] = {}
+        self.errors: Dict[str, Exception] = {}
 
 
 class DownloadError(TrendspygException):
@@ -22,12 +33,10 @@ class DownloadError(TrendspygException):
 class RateLimitError(TrendspygException):
     """Raised when rate limit is exceeded.
 
-    Google Trends may temporarily block requests if too many are made. On the
-    RSS and CSV paths, waiting a few minutes is usually enough. On the Explore
-    path this is also raised at once for Google's hard 429 block page (roughly
-    8-10 fresh browser sessions in a short burst): stop for tens of minutes at
-    least — do not retry in a loop; identical repeats are free with
-    ``cache="disk"``.
+    Keyword analysis raises it only after waiting (80 seconds by default), since
+    Google's refusals pass within about that time; ask again in a minute or two.
+    ``cookies="disk"``, the default, avoids most of them and ``cache="disk"`` answers repeats
+    without asking. On the other paths, wait a few minutes.
     """
 
     pass
@@ -37,7 +46,7 @@ class InvalidParameterError(TrendspygException):
     """Raised when invalid parameters are provided.
 
     Check that:
-    - geo is a valid country code (e.g., 'US', 'CA', 'UK')
+    - geo is a valid country code (e.g., 'US', 'CA', 'GB')
     - hours is one of: 4, 24, 48, 168
     - category is valid (e.g., 'all', 'sports', 'technology')
     """

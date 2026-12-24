@@ -1,6 +1,6 @@
 # trendspyg - Development Roadmap
 
-**Current Version:** v1.9.0
+**Current Version:** v2.0.0
 **Status:** Stable — actively developed
 
 ---
@@ -11,42 +11,40 @@ Build a free, open-source Python library for accessing Google Trends data - a mo
 
 ---
 
-## What's next (as of 2026-10-02)
+## What's next (as of 2026-12-24)
 
 Recorded here so the choices are visible, not just made.
 
-**Candidates, in the order we would take them:**
-1. **Region levels on the native Explore functions.** The widget spike is
-   done (1.9.0): replaying the page's by-region request with another
-   `resolution` returned 210 US metro areas (`DMA`), and low-volume regions
-   worldwide returned 229 instead of 56 countries with data. `CITY` was
-   refused for the US, and worldwide city rows carry coordinates instead of
-   codes. `trendspyg.compat` uses this already; exposing it natively needs the
-   envelope to record which level it holds (a schema minor bump).
-2. **Discoverability.** Listing the MCP server in the official MCP Registry
-   needs a decision first: the registry starts PyPI servers as `uvx <package>`,
-   and trendspyg's server command (`trendspyg-mcp`) is not its package name,
-   so a small `trendspyg-mcp` companion package is the clean route. Then a
-   short, honest comparison write-up and submissions to the lists that omit
-   trendspyg.
-3. **The direct engine's default.** Built in 1.9.0 as `engine="auto"` (direct
-   first, browser fallback), opt-in except in `trendspyg.compat`. Measured on
-   one night from one machine: 5-10x faster; refused after roughly a hundred
-   direct requests in half an hour (about five minutes at first; after
-   heavier use both engines were refused). Before making `"auto"` the default
-   everywhere: observe it over more days and machines, including how long
-   refusals last.
+1. **selenium as an extra.** Chrome is now only a fallback, but `selenium` is
+   still installed with every `pip install trendspyg`. A `trendspyg[browser]`
+   extra would make the install small; it would also leave users without the
+   fallback unless they ask for it.
+2. **Region levels on the native functions.** `trendspyg.compat` already serves
+   US metro areas and low-volume regions; the native envelope would have to
+   record which level it holds.
+3. **Discoverability.** Listing the MCP server in the official MCP Registry, and
+   a short, honest comparison write-up.
 4. **Related-query quality.** Rising lists returned searches unrelated to the
    keyword through every client tried on one machine. Establish whether other
    networks see the same.
 
-**The 2.0 conversation (not scheduled):** `selenium` is a required install
-even for RSS-only users (a bare `pip install trendspyg` pulls ~23 packages
-including browser automation). Moving the browser paths behind a
-`trendspyg[browser]` extra would be cleaner but is a breaking change for
-everyone who installs bare and uses Explore/CSV — so it is a **2.0** item, to
-be bundled with any other breaking clean-ups when there is a real reason to
-break. Until then 1.x stays additive; nothing here is promised.
+---
+
+## v2.0.0 - Limits Tested, Not Claimed
+
+**Released:** 2026-12-24
+
+- [x] Every documented limit tested against Google; the evidence is in
+  [docs/LIMITS.md](https://github.com/flack0x/trendspyg/blob/main/docs/LIMITS.md).
+- [x] No browser in normal use: the full trending list and keyword analysis are
+  read with plain requests, Chrome is the fallback.
+- [x] Refusals explained (90 questions a minute per address; new cookies wait
+  about 75 seconds on a busy one) and waited out.
+- [x] All 3,681 regions of keyword analysis and 1,138 of Trending Now.
+- [x] One keyword across regions or time ranges, in Python, CLI and MCP.
+- [x] pytrends' `multirange_interest_over_time`, `proxies` and full
+  `realtime_trending_searches`.
+- [x] Every defect of the 1.9.0 audit fixed, each with a test that fails on 1.9.0.
 
 ---
 

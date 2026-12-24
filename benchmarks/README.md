@@ -18,6 +18,9 @@ far more than anything in this library.
 These are *not* a CI gate — live-network timing on shared runners would fail
 randomly. They are measured on a real machine and re-recorded per release.
 
+> The numbers below are v1.0.0's, when the full list and Explore always used Chrome.
+> Since 2.0.0 they take about 1-4 s and 1 s; see [Limits, tested](https://github.com/flack0x/trendspyg/blob/main/docs/LIMITS.md).
+
 ## Results — v1.0.0
 
 Measured 2026-07-09 · Windows 11 · Python 3.13 · residential connection (Beirut) ·

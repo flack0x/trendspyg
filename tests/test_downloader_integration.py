@@ -24,6 +24,12 @@ from trendspyg.exceptions import (
 )
 
 
+@pytest.fixture(autouse=True)
+def no_real_waiting(monkeypatch):
+    """Retries back off 1-4 s and the export waits 1 s; the tests only need the order."""
+    monkeypatch.setattr("trendspyg.downloader.time.sleep", lambda _: None)
+
+
 class TestDownloadWithRetry:
     """Test retry mechanism"""
 
@@ -335,39 +341,6 @@ class TestDownloadGoogleTrendsCSVMocked:
 
     @patch("trendspyg.downloader.webdriver.Chrome")
     @patch("trendspyg.downloader.WebDriverWait")
-    @patch("trendspyg.downloader.os.listdir")
-    @patch("trendspyg.downloader.time.sleep")
-    def test_successful_download_flow(
-        self, mock_sleep, mock_listdir, mock_wait, mock_chrome, tmp_path
-    ):
-        """Test successful download flow"""
-        mock_driver = MagicMock()
-        mock_chrome.return_value = mock_driver
-
-        # Setup WebDriverWait to return mock elements
-        mock_element = MagicMock()
-        mock_wait.return_value.until.return_value = mock_element
-
-        # Simulate file appearing after download
-        mock_listdir.side_effect = [
-            [],  # First call - existing files
-            [],  # During wait loop
-            ["trends.csv"],  # File appears
-        ]
-
-        # Create actual CSV file
-        csv_file = tmp_path / "trends.csv"
-        csv_file.write_text("Trends,Search volume\nbitcoin,100K+\n")
-
-        with patch("trendspyg.downloader.os.path.join", return_value=str(csv_file)):
-            with patch("trendspyg.downloader.os.rename"):
-                result = download_google_trends_csv(geo="US", download_dir=str(tmp_path))
-
-        # Driver should be quit
-        mock_driver.quit.assert_called_once()
-
-    @patch("trendspyg.downloader.webdriver.Chrome")
-    @patch("trendspyg.downloader.WebDriverWait")
     @patch("trendspyg.downloader.time.sleep")
     def test_no_file_downloaded_error(self, mock_sleep, mock_wait, mock_chrome, tmp_path):
         """Test error when no file is downloaded"""
@@ -427,59 +400,6 @@ class TestDownloadGoogleTrendsCSVMocked:
 
         element.click.assert_called_once()  # opened status menu; never clicked Export
         mock_driver.quit.assert_called_once()
-
-    @patch("trendspyg.downloader.webdriver.Chrome")
-    @patch("trendspyg.downloader.WebDriverWait")
-    @patch("trendspyg.downloader.time.sleep")
-    def test_sort_info_message(self, mock_sleep, mock_wait, mock_chrome, tmp_path, capsys):
-        """Test sort info message is printed"""
-        mock_driver = MagicMock()
-        mock_chrome.return_value = mock_driver
-
-        mock_element = MagicMock()
-        mock_wait.return_value.until.return_value = mock_element
-
-        with patch("trendspyg.downloader.os.listdir", return_value=[]):
-            with pytest.raises(DownloadError):
-                download_google_trends_csv(geo="US", sort_by="volume", download_dir=str(tmp_path))
-
-        captured = capsys.readouterr()
-        # Progress goes to stderr; stdout stays pipe-clean (see _log)
-        assert "Sort by 'volume' only affects UI display" in captured.err
-
-    @patch("trendspyg.downloader.webdriver.Chrome")
-    @patch("trendspyg.downloader.WebDriverWait")
-    @patch("trendspyg.downloader.os.listdir")
-    @patch("trendspyg.downloader.time.sleep")
-    def test_dataframe_output_message(
-        self, mock_sleep, mock_listdir, mock_wait, mock_chrome, tmp_path, capsys
-    ):
-        """Test DataFrame output prints row count"""
-        mock_driver = MagicMock()
-        mock_chrome.return_value = mock_driver
-
-        mock_element = MagicMock()
-        mock_wait.return_value.until.return_value = mock_element
-
-        # Create CSV file
-        csv_file = tmp_path / "trends.csv"
-        csv_file.write_text("Trends,Search volume\nbitcoin,100K+\nethereum,50K+\n")
-
-        # Simulate file appearing
-        mock_listdir.side_effect = [
-            [],  # existing
-            ["trends.csv"],  # new file
-        ]
-
-        with patch("trendspyg.downloader.os.path.join", return_value=str(csv_file)):
-            with patch("trendspyg.downloader.os.rename"):
-                result = download_google_trends_csv(
-                    geo="US", output_format="dataframe", download_dir=str(tmp_path)
-                )
-
-        captured = capsys.readouterr()
-        # Progress goes to stderr; stdout stays pipe-clean (see _log)
-        assert "DataFrame with" in captured.err
 
 
 class TestMainFunction:
@@ -599,72 +519,71 @@ class TestHeadlessModeOptions:
         assert "--headless=new" not in args
 
 
-class TestFileWaitLoop:
-    """Test file download wait loop"""
+EXPORT = (
+    '"Trends","Search volume","Started","Ended","Trend breakdown","Explore link"\n'
+    '"null","2K+","December 23, 2026 at 7:10:00\u202fAM UTC+2",,"null,na","./explore?q=null"\n'
+    '"bitcoin","100K+","December 22, 2026 at 7:10:00\u202fAM UTC+2",'
+    '"December 23, 2026 at 1:10:00\u202fPM UTC+2","bitcoin","./explore?q=bitcoin&geo=US"\n'
+)
 
-    @patch("trendspyg.downloader.webdriver.Chrome")
-    @patch("trendspyg.downloader.WebDriverWait")
-    @patch("trendspyg.downloader.time.sleep")
-    def test_file_detected_after_wait(self, mock_sleep, mock_wait, mock_chrome, tmp_path):
-        """Test file is detected after wait loop"""
-        mock_driver = MagicMock()
-        mock_chrome.return_value = mock_driver
 
-        mock_element = MagicMock()
-        mock_wait.return_value.until.return_value = mock_element
+@pytest.fixture
+def chrome(monkeypatch):
+    """A fake Chrome whose Download CSV click writes Google's file into the chosen folder."""
+    driver = MagicMock()
+    driver.appears_at = 0  # how many waits pass before the file is there
 
-        # Create CSV file
-        csv_file = tmp_path / "trends.csv"
-        csv_file.write_text("Trends,Search volume\nbitcoin,100K+\n")
+    def start(options):
+        folder = options.experimental_options["prefs"]["download.default_directory"]
+        waits = []
 
-        # File appears after several checks
-        call_count = [0]
+        def sleep(_):
+            waits.append(1)
+            if driver.execute_script.called and len(waits) > driver.appears_at:
+                with open(os.path.join(folder, "trending.csv"), "w", encoding="utf-8") as handle:
+                    handle.write(EXPORT)
+                driver.appears_at = 10**9  # once
 
-        def listdir_side_effect(path):
-            call_count[0] += 1
-            if call_count[0] <= 3:
-                return []  # No files yet
-            return ["trends.csv"]  # File appears
+        monkeypatch.setattr("trendspyg.downloader.time.sleep", sleep)
+        return driver
 
-        with patch("trendspyg.downloader.os.listdir", side_effect=listdir_side_effect):
-            with patch("trendspyg.downloader.os.path.join", return_value=str(csv_file)):
-                with patch("trendspyg.downloader.os.rename"):
-                    result = download_google_trends_csv(geo="US", download_dir=str(tmp_path))
+    monkeypatch.setattr("trendspyg.downloader.webdriver.Chrome", lambda options: start(options))
+    monkeypatch.setattr("trendspyg.downloader.WebDriverWait", MagicMock())
+    return driver
 
-    @patch("trendspyg.downloader.webdriver.Chrome")
-    @patch("trendspyg.downloader.WebDriverWait")
-    @patch("trendspyg.downloader.time.sleep")
-    def test_final_check_finds_file(self, mock_sleep, mock_wait, mock_chrome, tmp_path):
-        """Test file is found in final check after loop timeout"""
-        mock_driver = MagicMock()
-        mock_chrome.return_value = mock_driver
 
-        mock_element = MagicMock()
-        mock_wait.return_value.until.return_value = mock_element
+class TestChromeExport:
+    """engine="browser" from the click to the returned data, with a real file in between."""
 
-        # Create CSV file
-        csv_file = tmp_path / "trends.csv"
-        csv_file.write_text("Trends,Search volume\nbitcoin,100K+\n")
+    def test_file_is_renamed_repaired_and_returned(self, chrome, tmp_path):
+        path = download_google_trends_csv(
+            geo="US", engine="browser", download_dir=str(tmp_path), hours=48
+        )
+        assert os.listdir(tmp_path) == [os.path.basename(path)]
+        assert os.path.basename(path).startswith("trends_US_48h_all_")
+        text = open(path, encoding="utf-8").read()
+        assert "https://trends.google.com/trends/explore?q=bitcoin&geo=US" in text
+        assert "./explore" not in text
+        chrome.quit.assert_called_once()
 
-        # File only appears after the loop completes (in final check)
-        # Loop runs max 20 iterations (10s / 0.5s check_interval)
-        call_count = [0]
+    def test_late_file_is_still_found(self, chrome, tmp_path):
+        chrome.appears_at = 12
+        rows = download_google_trends_csv(
+            geo="US", engine="browser", output_format="dict", download_dir=str(tmp_path)
+        )
+        assert [row["Trends"] for row in rows] == ["null", "bitcoin"]
 
-        def listdir_side_effect(path):
-            call_count[0] += 1
-            # First call is for existing_files, then loop calls
-            # After ~21 calls (1 initial + 20 loop), then 2 final checks
-            if call_count[0] <= 21:
-                return []  # No files during loop
-            return ["trends.csv"]  # Final check finds file
+    def test_sort_is_applied_to_the_export(self, chrome, tmp_path):
+        rows = download_google_trends_csv(
+            geo="US", engine="browser", output_format="dict", sort_by="volume"
+        )
+        assert [row["Trends"] for row in rows] == ["bitcoin", "null"]
 
-        with patch("trendspyg.downloader.os.listdir", side_effect=listdir_side_effect):
-            with patch("trendspyg.downloader.os.path.join", return_value=str(csv_file)):
-                with patch("trendspyg.downloader.os.rename"):
-                    with patch("trendspyg.downloader.os.makedirs"):
-                        result = download_google_trends_csv(geo="US", download_dir=str(tmp_path))
-
-        assert result is not None
+    def test_search_terms_that_look_like_missing_values_survive(self, chrome, tmp_path):
+        pytest.importorskip("pandas")
+        frame = download_google_trends_csv(geo="US", engine="browser", output_format="dataframe")
+        assert list(frame["Trends"]) == ["null", "bitcoin"]
+        assert list(frame["Ended"].isna()) == [True, False]
 
 
 class TestCustomExceptionReRaise:

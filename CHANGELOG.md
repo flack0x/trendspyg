@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-24
+
+Every limit the documentation claimed was tested against Google. Most were our
+own and are removed; the rest is listed with evidence in
+[docs/LIMITS.md](https://github.com/flack0x/trendspyg/blob/main/docs/LIMITS.md). What behaves differently after upgrading is in
+[Upgrading to 2.0.0](https://github.com/flack0x/trendspyg/blob/main/docs/INTERPRETING_DATA.md#upgrading-to-200).
+
+### Changed
+- **Keyword analysis asks Google directly by default** (`engine="auto"`; it was
+  `"browser"`): about a second instead of 10-30. Chrome is started only if
+  direct requests fail. Asked in the same minute, both gave identical values
+  (106 of 106 points).
+- **The full trending list needs no browser** (`download_google_trends_csv`,
+  `trendspyg csv`, MCP `get_trending_full`): 1-4 seconds instead of 10-15. The
+  rows equal Google's CSV export of the same minute (383 of 383 for the US).
+  New `engine=` / `--engine` with `"auto"`, `"http"` and `"browser"`.
+- **Refusals (HTTP 429) are waited out** for `max_retries` x `retry_wait`
+  seconds (80 by default), with the same cookie, in direct requests and in
+  Chrome. Google allows about 90 questions a minute per address and, on a busy
+  address, refuses cookies younger than about 75 seconds. 1.x started a new
+  cookie each time, gave up at once and called the result an IP block.
+- **Google's visitor cookie is kept between runs by default** (`cookies="disk"`,
+  `--cookies disk`; it was opt-in), so that only the first run may have to wait.
+  It is the anonymous cookie any visitor gets, in a small file beside the
+  archive DB. `cookies=False` / `--cookies off` writes nothing. It now serves
+  direct requests too and is saved before it is accepted, so that it can age.
+- `sort_by` sorts. It used to change only the page Chrome exported from.
+- `output_format="dict"` of the full list has `None` for missing values and
+  needs no pandas. DataFrame, dict and normalized results leave no file behind
+  unless `download_dir` is given, and files no longer overwrite each other.
+- Comparison schema 1.2.
+
+### Added
+- Every region Google has: 3,681 for keyword analysis (provinces, US metro
+  areas, China and other countries without a trending list) and 1,138 with a
+  Trending Now list. 1.9.0 accepted 176. `trendspyg list --type regions` and
+  `explore-regions`; `country` on the MCP tool `list_supported_options`.
+- `download_google_trends_comparison` compares one keyword across regions
+  (`geo=["US", "GB"]`) or equally long date ranges (`timeframe=[...]`), also in
+  the CLI (repeat `--geo` / `--timeframe`) and MCP.
+- `on_error="skip"` on both RSS batch functions.
+- `trendspyg.compat`: `multirange_interest_over_time()`, `proxies=`, and
+  `realtime_trending_searches()` with categories and related searches from the
+  full list. The multirange and region tables equal pytrends 4.9.2's.
+- Python 3.14 is tested.
+
+### Fixed
+- A keyword containing a comma returned another keyword's data without a
+  warning ("paris, france" gave "paris"). It is now asked as one keyword.
+- `prune_archive("yesterday")`, or any other text that is not a date, deleted
+  the whole archive; dates with a UTC offset were compared as text.
+- One failing region lost the results of the whole batch. The rest is now
+  fetched, and the exception carries `.results` and `.errors`.
+- A refused RSS feed is asked again after 2 and 5 seconds. Google refuses single
+  feeds at random once an address has asked for hundreds; 1.x gave up at once.
+- `max_concurrent=0` hung forever.
+- `watch` accepted unknown `--events` and then never reported anything; one
+  failed poll ended the watch.
+- Under MCP SDK 2.x a failing tool told the agent only "Error executing tool";
+  it now says why.
+- Time ranges and keywords Google would reject are refused before any request;
+  a question Google rejects (HTTP 400) no longer starts Chrome.
+- Explore links are complete and encoded for every keyword.
+- Trends named "null" or "NA" were read as missing.
+- Topic lookup says what to do when Google's own lookup fails for a common word.
+- The weekly live check no longer depends on the word "apple", for which Google
+  stopped answering.
+
+### Not served, with the evidence
+- Related topics and city-level interest: Google answers automated visitors with
+  an empty list, and with city names without values.
+
 ## [1.9.0] - 2026-10-02
 
 pytrends code runs on trendspyg after changing its imports.
@@ -955,7 +1027,8 @@ This release refocuses the library on its core strength: **real-time trending da
 - Real-time monitoring capabilities
 - Best-in-class documentation
 
-[Unreleased]: https://github.com/flack0x/trendspyg/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/flack0x/trendspyg/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/flack0x/trendspyg/compare/v1.9.0...v2.0.0
 [1.9.0]: https://github.com/flack0x/trendspyg/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/flack0x/trendspyg/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/flack0x/trendspyg/compare/v1.6.0...v1.7.0
@@ -979,11 +1052,6 @@ This release refocuses the library on its core strength: **real-time trending da
 [0.4.5]: https://github.com/flack0x/trendspyg/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/flack0x/trendspyg/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/flack0x/trendspyg/compare/v0.4.2...v0.4.3
-[0.4.0]: https://github.com/flack0x/trendspyg/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/flack0x/trendspyg/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/flack0x/trendspyg/compare/v0.1.4...v0.2.0
-[0.1.4]: https://github.com/flack0x/trendspyg/compare/v0.1.3...v0.1.4
-[0.1.3]: https://github.com/flack0x/trendspyg/compare/v0.1.2...v0.1.3
-[0.1.2]: https://github.com/flack0x/trendspyg/compare/v0.1.1...v0.1.2
-[0.1.1]: https://github.com/flack0x/trendspyg/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/flack0x/trendspyg/releases/tag/v0.1.0
+[0.4.0]: https://pypi.org/project/trendspyg/0.4.0/
+[0.3.0]: https://pypi.org/project/trendspyg/0.3.0/
+[0.2.0]: https://pypi.org/project/trendspyg/0.2.0/

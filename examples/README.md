@@ -42,8 +42,8 @@ python examples/caching_example.py
 | Basic RSS | `trendspyg` |
 | Async/Batch | `trendspyg[async]` (aiohttp) |
 | DataFrame | `trendspyg[analysis]` (pandas) |
-| CSV Export | Chrome browser |
-| Explore / interest over time | Chrome browser |
+| Full trending list (CSV) | Nothing extra (pandas for DataFrame output) |
+| Explore / interest over time | Nothing extra |
 | Monitoring (`watch`) | `trendspyg` (RSS-only, poll-safe) |
 
 ## Quick Reference
@@ -64,7 +64,7 @@ results = download_google_trends_rss_batch(['US', 'GB', 'CA'])
 # Normalized output - one unified, JSON-safe schema (great for agents)
 env = download_google_trends_rss(geo='US', normalize=True)
 
-# Interest over time for a keyword (Explore path, requires Chrome)
+# Interest over time for a keyword (Explore path)
 from trendspyg import download_google_trends_interest_over_time
 series = download_google_trends_interest_over_time('bitcoin', geo='US', timeframe='today 12-m')
 

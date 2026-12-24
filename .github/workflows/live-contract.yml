@@ -31,8 +31,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e .[analysis,cli] pytest
-      # The CSV and Explore paths drive Chrome; ubuntu-latest ships Google Chrome
-      # and Selenium Manager fetches the matching driver on first use.
+      # Chrome is the fallback of both paths and has its own check; ubuntu-latest
+      # ships it and Selenium Manager fetches the matching driver on first use.
       - name: Chrome
         run: google-chrome --version
       - name: Live contract

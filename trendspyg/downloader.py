@@ -1,24 +1,39 @@
 #!/usr/bin/env python3
 """
-Configurable Google Trends CSV Downloader
-Download trends with custom filters: location, time period, category, sort, etc.
+The full Trending Now list: hundreds of current trends with time, category and
+status filters (about 1-4 seconds over plain HTTP; Chrome only as a fallback).
 
 Usage Examples:
-    # Download US trends from past 24 hours
-    py download_trends_configurable.py
+    # US trends from the past 24 hours
+    python -m trendspyg.downloader
 
-    # Download Canada trends from past 4 hours, Sports only
-    py download_trends_configurable.py --geo CA --hours 4 --category sports
+    # Canada, past 4 hours, sports only
+    python -m trendspyg.downloader --geo CA --hours 4 --category sports
 
-    # Download UK trends from past 7 days, sorted by search volume
-    py download_trends_configurable.py --geo UK --hours 168 --sort volume
+    # England, past 7 days, sorted by search volume
+    python -m trendspyg.downloader --geo GB-ENG --hours 168 --sort volume
 """
 
 import argparse
+import csv
 import os
 import sys
+import tempfile
 import time
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Set, Union, cast
+from contextlib import contextmanager
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Union,
+    cast,
+)
 
 from selenium import webdriver
 
@@ -40,10 +55,19 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 # Import config and exceptions
+from ._trending import CSV_COLUMNS, fetch_trending
 from .archive import _store_snapshot_safely
-from .config import CATEGORIES, COUNTRIES, US_STATES
-from .exceptions import BrowserError, DownloadError, InvalidParameterError
-from .normalize import normalize_csv
+from .config import CATEGORIES
+from .exceptions import (
+    BrowserError,
+    DownloadError,
+    InvalidParameterError,
+    ParseError,
+    RateLimitError,
+)
+from .normalize import _parse_csv_datetime, normalize_csv
+from .regions import validate_geo
+from .utils import _parse_traffic_to_min
 
 # Type aliases
 OutputFormat = Literal["csv", "json", "parquet", "dataframe", "dict"]
@@ -178,42 +202,6 @@ def _download_with_retry(download_func: Callable[[], Any], max_retries: int = 3)
                 raise
 
 
-def validate_geo(geo: str) -> str:
-    """Validate geo parameter against available countries and US states.
-
-    Args:
-        geo: Country or US state code
-
-    Raises:
-        InvalidParameterError: If geo code is invalid
-
-    Returns:
-        Validated geo code (uppercased)
-    """
-    geo = geo.upper()
-
-    if geo in COUNTRIES or geo in US_STATES:
-        return geo
-
-    # Try to find similar matches for helpful error message
-    similar = [
-        code
-        for code in list(COUNTRIES.keys()) + list(US_STATES.keys())
-        if len(geo) > 0 and code.startswith(geo[0])
-    ][:5]
-    if geo == "UK":
-        similar = ["GB"]
-
-    error_msg = f"Invalid geo code '{geo}'."
-    if similar:
-        error_msg += f" Did you mean one of: {', '.join(similar)}?"
-    error_msg += f"\n\nAvailable: {len(COUNTRIES)} countries (US, CA, UK, DE, FR, ...) "
-    error_msg += f"or {len(US_STATES)} US states (CA, NY, TX, FL, ...)"
-    error_msg += "\n\nSee trendspyg.config.COUNTRIES and trendspyg.config.US_STATES for full list."
-
-    raise InvalidParameterError(error_msg)
-
-
 def validate_hours(hours: int) -> int:
     """Validate hours parameter against available time periods.
 
@@ -252,6 +240,10 @@ def validate_category(category: str) -> str:
     Returns:
         Validated category (lowercased)
     """
+    if not isinstance(category, str):
+        raise InvalidParameterError(
+            f"category must be a string such as 'sports' (got {category!r})."
+        )
     category = category.lower()
 
     if category in CATEGORIES:
@@ -289,8 +281,10 @@ def _convert_csv_to_format(
     """
     if output_format == "csv":
         return csv_path
+    if output_format == "dict":
+        return _joined(_read_export(csv_path))
 
-    # Import pandas for all non-CSV formats
+    # Import pandas for the remaining formats
     try:
         import pandas as pd
     except ImportError:
@@ -301,17 +295,14 @@ def _convert_csv_to_format(
 
     # Read CSV
     try:
-        df = pd.read_csv(csv_path)
+        # Only an empty cell is missing: "null" and "NA" are real search terms.
+        df = pd.read_csv(csv_path, keep_default_na=False, na_values=[""])
     except Exception as e:
         raise DownloadError(f"Failed to read CSV file: {e}")
 
     # Return DataFrame directly if requested
     if output_format == "dataframe":
         return df
-
-    # Return a list of row dicts if requested
-    if output_format == "dict":
-        return df.to_dict("records")
 
     # Convert to other formats
     base_path = csv_path.rsplit(".", 1)[0]  # Remove .csv extension
@@ -346,71 +337,95 @@ def _convert_csv_to_format(
     raise InvalidParameterError(f"Unsupported output format: {output_format}")
 
 
-def download_google_trends_csv(
-    geo: str = "US",
-    hours: int = 24,
-    category: str = "all",
-    active_only: bool = False,
-    sort_by: str = "relevance",
-    headless: bool = True,
-    download_dir: Optional[str] = None,
-    output_format: OutputFormat = "csv",
-    normalize: bool = False,
-    timeout: int = 10,
-    max_retries: int = 3,
-    archive: bool = False,
-    db_path: Optional[str] = None,
-) -> CsvResult:
-    """
-    Download Google Trends data with configurable filters and output formats
+def _read_export(csv_path: str) -> List[Dict[str, Any]]:
+    """Rows of a CSV export: empty cells are ``None``, Google's relative links are made whole."""
+    try:
+        with open(csv_path, encoding="utf-8-sig", newline="") as handle:
+            rows = [
+                {name: value or None for name, value in row.items() if name is not None}
+                for row in csv.DictReader(handle, strict=True)
+            ]
+    except (OSError, UnicodeDecodeError, csv.Error) as e:
+        raise DownloadError(f"Failed to read CSV file: {e}")
+    for row in rows:
+        link = row.get("Explore link")
+        if link and link.startswith("./"):
+            row["Explore link"] = "https://trends.google.com/trends/" + link[2:]
+    return rows
 
-    Args:
-        geo: Country code (US, CA, UK, IN, JP, etc.)
-        hours: Time period in hours (4, 24, 48, 168)
-        category: Category filter (all, sports, entertainment, etc.)
-        active_only: Show only active trends
-        sort_by: Sort criteria (relevance, title, volume, recency)
-        headless: Run browser in headless mode
-        download_dir: Directory to save file
-        output_format: Output format (csv, json, parquet, dataframe, dict)
-        normalize: If True, return a unified agent-friendly NormalizedEnvelope
-            dict (output_format is ignored). See trendspyg.types.NormalizedEnvelope.
-        timeout: Seconds to wait for the page/Export control and for the file to
-            download; also caps the page-load hang via set_page_load_timeout.
-        max_retries: How many times to attempt the scrape on a transient failure
-        archive: Also record this fetch (as a normalized snapshot) in the local
-            archive DB. A failed archive write warns instead of raising.
-        db_path: Archive file (default: TRENDSPYG_DB env var, else the
-            platform data directory)
-            (timeout / blocked click / no file). Browser-start failures are not
-            retried. 1 disables retries.
 
-    Returns:
-        Path to downloaded file (for csv/json/parquet) or DataFrame (for dataframe format),
-        or None if failed
+def _joined(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Rows as Google's export holds them: related searches in one comma-joined cell."""
+    return [
+        (
+            {**row, "Trend breakdown": ",".join(row["Trend breakdown"])}
+            if isinstance(row.get("Trend breakdown"), list)
+            else row
+        )
+        for row in rows
+    ]
 
-    Raises:
-        InvalidParameterError: If any parameters are invalid
-        BrowserError: If browser automation fails
-        DownloadError: If file download fails
-    """
-    # Validate input parameters
-    geo = validate_geo(geo)
-    hours = validate_hours(hours)
-    category = validate_category(category)
-    # Fail fast on a bad output_format instead of launching a browser and doing a
-    # full download first. (normalize=True ignores output_format, so skip it then.)
-    if not normalize and output_format not in ("csv", "json", "parquet", "dataframe", "dict"):
-        raise InvalidParameterError(f"Unsupported output format: {output_format}")
-    max_retries = max(1, max_retries)
 
-    # Setup download directory
-    if download_dir is None:
-        # Default to 'downloads' folder in current working directory
-        download_dir = os.path.join(os.getcwd(), "downloads")
-    download_dir = os.path.abspath(download_dir)
-    os.makedirs(download_dir, exist_ok=True)
+def _write_export(path: str, rows: List[Dict[str, Any]]) -> None:
+    """Write rows with Google's column names and order (any extra columns follow)."""
+    extra = [name for row in rows[:1] for name in row if name not in CSV_COLUMNS]
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, [*CSV_COLUMNS, *extra], lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(_joined(rows))
 
+
+def _sort_rows(rows: List[Dict[str, Any]], sort_by: str) -> List[Dict[str, Any]]:
+    """Google's own order for ``relevance``; the others sort by the column they name."""
+    if sort_by == "title":
+        return sorted(rows, key=lambda row: (row.get("Trends") or "").casefold())
+    if sort_by == "volume":
+        return sorted(rows, key=lambda row: -_parse_traffic_to_min(row.get("Search volume")))
+    if sort_by == "recency":
+
+        def started(row: Dict[str, Any]) -> float:
+            iso = _parse_csv_datetime(row.get("Started"))
+            return datetime.fromisoformat(iso).timestamp() if iso else 0.0
+
+        return sorted(rows, key=started, reverse=True)
+    return rows
+
+
+@contextmanager
+def _output_folder(download_dir: Optional[str], keep_file: bool) -> Iterator[str]:
+    """The folder results are written to; a temporary one when no file is wanted."""
+    if not keep_file:
+        with tempfile.TemporaryDirectory(prefix="trendspyg_") as folder:
+            yield folder
+        return
+    # Default to a 'downloads' folder in the current working directory
+    folder = os.path.abspath(download_dir or os.path.join(os.getcwd(), "downloads"))
+    os.makedirs(folder, exist_ok=True)
+    yield folder
+
+
+def _new_export_path(folder: str, geo: str, hours: int, category: str) -> str:
+    """A file name describing the request, never one that already exists."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = os.path.join(folder, f"trends_{geo}_{hours}h_{category}_{stamp}")
+    path, number = base + ".csv", 1
+    while os.path.exists(path):
+        number += 1
+        path = f"{base}-{number}.csv"
+    return path
+
+
+def _export_with_chrome(
+    geo: str,
+    hours: int,
+    category: str,
+    active_only: bool,
+    headless: bool,
+    download_dir: str,
+    timeout: int,
+    max_retries: int,
+) -> str:
+    """Export the list with the page's own Download CSV button; returns the file's path."""
     # Get existing files
     existing_files = set(f for f in os.listdir(download_dir) if f.endswith(".csv"))
 
@@ -454,7 +469,6 @@ def download_google_trends_csv(
     _log(f"       Time: Past {hours} hours")
     _log(f"       Category: {category}")
     _log(f"       Active only: {active_only}")
-    _log(f"       Sort: {sort_by}")
 
     # Initialize browser. Browser-start failures are NOT transient (missing
     # Chrome, driver mismatch), so this is intentionally outside the retry.
@@ -516,15 +530,6 @@ def download_google_trends_csv(
                 _log("[INFO] Enabling 'Active trends only' filter...")
                 _verify_active_only(driver, timeout)
 
-            # 2. Apply sort if not default (relevance)
-            # NOTE: Sort appears to only affect UI table display, not CSV export order
-            # CSV always exports in relevance order regardless of sort selection
-            if sort_by.lower() != "relevance":
-                _log(
-                    f"[INFO] Note: Sort by '{sort_by}' only affects UI display "
-                    "(CSV exports in relevance order)"
-                )
-
             # Click Export button
             _log("[INFO] Downloading CSV...")
             export_button = WebDriverWait(driver, timeout).until(
@@ -570,15 +575,8 @@ def download_google_trends_csv(
                 )
                 full_path = os.path.join(download_dir, downloaded_file)
 
-                # Rename file with configuration info
-                timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-                new_name = f"trends_{geo}_{hours}h_{category}_{timestamp}.csv"
-                new_path = os.path.join(download_dir, new_name)
-
+                new_path = _new_export_path(download_dir, geo, hours, category)
                 os.rename(full_path, new_path)
-
-                _log(f"[OK] Downloaded: {new_name}")
-                _log(f"[OK] Location: {new_path}")
                 return new_path
 
             raise DownloadError(
@@ -634,38 +632,138 @@ def download_google_trends_csv(
 
     # Retry only the scrape (transient throttle/overlay), then quit once.
     try:
-        new_path = cast(str, _download_with_retry(_scrape, max_retries=max_retries))
+        return cast(str, _download_with_retry(_scrape, max_retries=max_retries))
     finally:
         driver.quit()
 
-    # Convert once, outside the retry: a missing-pandas/pyarrow ImportError here
-    # is not transient and must surface immediately, not be retried 3x.
-    if normalize or archive:
-        rows = cast(
-            List[Dict[str, Any]],
-            _convert_csv_to_format(new_path, "dict", download_dir),
-        )
-        envelope = normalize_csv(
-            rows,
-            geo,
-            request={
-                "hours": hours,
-                "category": category,
-                "active_only": active_only,
-                "sort_by": sort_by,
-            },
-        )
-        if archive:
-            _store_snapshot_safely(envelope, db_path=db_path)
-        if normalize:
-            _log(f"[OK] Normalized {len(rows)} trends")
-            return envelope
 
-    result = _convert_csv_to_format(new_path, output_format, download_dir)
-    if output_format == "dataframe":
-        _log(f"[OK] Converted to DataFrame with {len(result)} rows")
-    elif output_format == "dict":
-        _log(f"[OK] Converted to list of {len(result)} dicts")
+def download_google_trends_csv(
+    geo: str = "US",
+    hours: int = 24,
+    category: str = "all",
+    active_only: bool = False,
+    sort_by: str = "relevance",
+    headless: bool = True,
+    download_dir: Optional[str] = None,
+    output_format: OutputFormat = "csv",
+    normalize: bool = False,
+    timeout: int = 10,
+    max_retries: int = 3,
+    archive: bool = False,
+    db_path: Optional[str] = None,
+    engine: str = "auto",
+) -> CsvResult:
+    """
+    Download the full Trending Now list, with filters and several output formats.
+
+    Since 2.0.0 this reads the list Google puts in the page itself, with one
+    plain HTTP request (about 1-4 seconds) and no browser. Chrome starts only
+    if that request fails. Both ways return the same rows.
+
+    Args:
+        geo: One of Google's 125 Trending Now countries ("US", "GB") or 1,013
+            sub-regions ("US-CA", "GB-ENG"); see trendspyg.regions.region_names()
+        hours: Time period in hours (4, 24, 48, 168). Google offers no others:
+            asked for any other number, it answers with 24 hours.
+        category: Category filter (all, sports, entertainment, etc.)
+        active_only: Only trends that have not ended
+        sort_by: relevance (Google's own order), title (A-Z), volume (highest
+            first) or recency (latest start first). Applied to the returned
+            rows since 2.0.0; before, it had no effect.
+        headless: Run Chrome headless (Chrome only)
+        download_dir: Directory to save the file in (default: ./downloads).
+            The in-memory results (dataframe, dict, normalize) leave a CSV
+            file behind only if you pass this.
+        output_format: csv, json or parquet (returns the file's path),
+            dataframe or dict (returns the data)
+        normalize: If True, return a unified agent-friendly NormalizedEnvelope
+            dict (output_format is ignored). See trendspyg.types.NormalizedEnvelope.
+        timeout: Seconds to wait for Google (for Chrome: for the page, the
+            Export control and the file, each)
+        max_retries: Attempts for a transient failure. Failures to start Chrome
+            are not retried. 1 disables retries.
+        archive: Also record this fetch (as a normalized snapshot) in the local
+            archive DB. A failed archive write warns instead of raising.
+        db_path: Archive file (default: TRENDSPYG_DB env var, else the
+            platform data directory)
+        engine: "auto" (default: plain HTTP, Chrome if that fails), "http"
+            (never starts Chrome) or "browser" (always Chrome, as before 2.0.0)
+
+    Returns:
+        Path to the file (csv/json/parquet), a DataFrame (dataframe), a list of
+        row dicts (dict; missing values are None), or the envelope (normalize)
+
+    Raises:
+        InvalidParameterError: If any parameters are invalid
+        RateLimitError: If Google refuses the request (engine="http")
+        BrowserError: If browser automation fails
+        DownloadError: If the download fails
+        ParseError: If Google's page no longer holds a readable list (engine="http")
+    """
+    # Validate everything before the first request
+    geo = validate_geo(geo)
+    hours = validate_hours(hours)
+    category = validate_category(category)
+    if not normalize and output_format not in ("csv", "json", "parquet", "dataframe", "dict"):
+        raise InvalidParameterError(f"Unsupported output format: {output_format}")
+    sort_by = str(sort_by).lower()
+    if sort_by not in SORT_OPTIONS:
+        raise InvalidParameterError(
+            f"Invalid sort_by: {sort_by!r}. Must be one of: {', '.join(SORT_OPTIONS)}"
+        )
+    if engine not in ("auto", "http", "browser"):
+        raise InvalidParameterError(
+            f"Invalid engine: {engine!r}. Use 'auto' (plain HTTP, Chrome if that fails), "
+            "'http' (never starts Chrome) or 'browser' (always Chrome)."
+        )
+    max_retries = max(1, max_retries)
+
+    rows: Optional[List[Dict[str, Any]]] = None
+    if engine != "browser":
+
+        def fetch() -> List[Dict[str, Any]]:
+            category_id = int(CATEGORIES[category]) if CATEGORIES[category] else None
+            return fetch_trending(geo, hours, category_id, active_only, timeout)
+
+        try:
+            # "auto" has Chrome to fall back on, so it does not wait out retries here.
+            rows = _download_with_retry(fetch, max_retries) if engine == "http" else fetch()
+        except (RateLimitError, DownloadError, ParseError) as exc:
+            if engine == "http":
+                raise
+            _log(f"[INFO] Plain request failed ({exc}); using Chrome.")
+
+    in_memory = normalize or output_format in ("dataframe", "dict")
+    with _output_folder(download_dir, not in_memory or download_dir is not None) as folder:
+        if rows is None:
+            path = _export_with_chrome(
+                geo, hours, category, active_only, headless, folder, timeout, max_retries
+            )
+            rows = _read_export(path)
+        else:
+            path = _new_export_path(folder, geo, hours, category)
+        rows = _sort_rows(rows, sort_by)
+        _write_export(path, rows)
+
+        if normalize or archive:
+            envelope = normalize_csv(
+                rows,
+                geo,
+                request={
+                    "hours": hours,
+                    "category": category,
+                    "active_only": active_only,
+                    "sort_by": sort_by,
+                },
+            )
+            if archive:
+                _store_snapshot_safely(envelope, db_path=db_path)
+            if normalize:
+                _log(f"[OK] Normalized {len(rows)} trends")
+                return envelope
+
+        result = _convert_csv_to_format(path, output_format, folder)
+    _log(f"[OK] {len(rows)} trends" + (f": {result}" if isinstance(result, str) else ""))
     return result
 
 
@@ -681,8 +779,8 @@ Examples:
   # Canada, past 4 hours
   %(prog)s --geo CA --hours 4
 
-  # UK, past 7 days, Sports only, sorted by volume
-  %(prog)s --geo UK --hours 168 --category sports --sort volume
+  # United Kingdom, past 7 days, Sports only, sorted by volume
+  %(prog)s --geo GB --hours 168 --category sports --sort volume
 
   # India, active trends only
   %(prog)s --geo IN --active-only
@@ -691,7 +789,7 @@ Examples:
   %(prog)s --geo JP --category entertainment --sort recency
 
 Available countries (geo codes):
-  US, CA, UK, AU, IN, JP, DE, FR, BR, MX, ES, IT, RU, KR, and many more
+  US, CA, GB, AU, IN, JP, DE, FR, BR, MX, ES, IT, RU, KR, and many more
 
 Available categories:
   all, sports, entertainment, business, politics, technology, health,
@@ -700,7 +798,7 @@ Available categories:
     )
 
     parser.add_argument(
-        "--geo", type=str, default="US", help="Country code (US, CA, UK, IN, JP, etc.). Default: US"
+        "--geo", type=str, default="US", help="Region code (US, CA, GB, GB-ENG, etc.). Default: US"
     )
 
     parser.add_argument(
